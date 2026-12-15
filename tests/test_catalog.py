@@ -21,8 +21,10 @@ from backend.app.catalog import (
 from backend.app.embeddings import DINOV2_BASE_DIM, DINOv2Embedder, l2_normalize
 from scripts.build_cards_catalog import (
     ParsedCard,
+    _extract_image_number_tokens,
     collect_local_catalog_cards,
     embed_cards_resilient,
+    index_local_image_sets,
     parse_tcgdex_card,
     parse_tcgdex_set,
     strip_ts_comments,
@@ -562,3 +564,40 @@ def test_upsert_cards_batch_prefer_fresh_connections_parallel() -> None:
     )
     assert written == 5
     assert len(fresh_conns) == 3
+
+
+def test_extract_image_number_tokens_and_subset_aliases(tmp_path: Path) -> None:
+    assert _extract_image_number_tokens("sv1_en_001-1") == ["001"]
+    assert _extract_image_number_tokens("sv2_en_045") == ["045"]
+    assert _extract_image_number_tokens("svbsp_en_005") == ["005"]
+    assert _extract_image_number_tokens("h01-ampharos-expedition") == ["h01"]
+    assert _extract_image_number_tokens("30th-Anniversary-Card-List-10-Common") == ["10"]
+    assert _extract_image_number_tokens("unown-unseen-forces-uf-a") == ["a"]
+
+    tcg_dir = tmp_path / "tcgdex" / "data"
+    serie_dir = tcg_dir / "Sword & Shield"
+    parent_cards = serie_dir / "Shining Fates"
+    subset_cards = serie_dir / "Shining Fates Shiny Vault"
+    parent_cards.mkdir(parents=True)
+    subset_cards.mkdir(parents=True)
+
+    (serie_dir / "Shining Fates.ts").write_text(
+        'const s = { id: "swsh4.5", name: { en: "Shining Fates" }, cardCount: { official: 72 } }\n',
+        encoding="utf-8",
+    )
+    (serie_dir / "Shining Fates Shiny Vault.ts").write_text(
+        'const s = { id: "swsh4.5sv", name: { en: "Shining Fates Shiny Vault" }, '
+        "cardCount: { official: 122 } }\n",
+        encoding="utf-8",
+    )
+
+    img_dir = tmp_path / "cards-images" / "Pokemon TCG" / "shining-fates"
+    img_dir.mkdir(parents=True)
+    Image.new("RGB", (60, 84)).save(img_dir / "en_US-SF-SV001-rowlet.jpg")
+
+    from scripts.build_cards_catalog import discover_local_sets
+
+    parsed_sets = discover_local_sets(tcg_dir)
+    matched_dirs = index_local_image_sets(tmp_path / "cards-images", parsed_sets)
+    assert matched_dirs["swsh4.5"] == img_dir
+    assert matched_dirs["swsh4.5sv"] == img_dir
