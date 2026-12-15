@@ -1,0 +1,296 @@
+"""Слой работы с таблицей `cards_catalog` (PostgreSQL + pgvector)."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import numpy as np
+import psycopg
+from pgvector.psycopg import register_vector
+from pydantic import BaseModel, Field, field_validator
+
+from backend.app.embeddings import DINOV2_BASE_DIM, l2_normalize
+from shared.contracts import IdentifiedCard
+
+_INSERT_COLUMNS = (
+    "external_id",
+    "name",
+    "set_code",
+    "set_name",
+    "card_number",
+    "language",
+    "rarity",
+    "is_holo",
+    "reference_url",
+    "embedding",
+    "price_raw_usd",
+    "price_psa9_usd",
+    "price_psa10_usd",
+)
+
+_ROW_PLACEHOLDER = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s)"
+
+_ON_CONFLICT_UPDATE = """
+ON CONFLICT (external_id) DO UPDATE SET
+    name = EXCLUDED.name,
+    set_code = EXCLUDED.set_code,
+    set_name = EXCLUDED.set_name,
+    card_number = EXCLUDED.card_number,
+    language = EXCLUDED.language,
+    rarity = EXCLUDED.rarity,
+    is_holo = EXCLUDED.is_holo,
+    reference_url = EXCLUDED.reference_url,
+    embedding = COALESCE(EXCLUDED.embedding, cards_catalog.embedding),
+    price_raw_usd = COALESCE(EXCLUDED.price_raw_usd, cards_catalog.price_raw_usd),
+    price_psa9_usd = COALESCE(EXCLUDED.price_psa9_usd, cards_catalog.price_psa9_usd),
+    price_psa10_usd = COALESCE(EXCLUDED.price_psa10_usd, cards_catalog.price_psa10_usd)
+"""
+
+
+def _coerce_embedding(
+    embedding: Sequence[float] | np.ndarray,
+    expected_dim: int = DINOV2_BASE_DIM,
+) -> np.ndarray:
+    arr = np.asarray(embedding, dtype=np.float32)
+    if arr.ndim != 1 or arr.shape[0] != expected_dim:
+        raise ValueError(
+            f"Ожидался 1D вектор размерности {expected_dim}, получено shape={arr.shape}."
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Эмбеддинг содержит NaN или бесконечные значения.")
+    return l2_normalize(arr)
+
+
+def format_vector_literal(vec: np.ndarray) -> str:
+    """Форматирует 1D float32-вектор в компактный pgvector-литерал `[x1,x2,...]`."""
+    return "[" + ",".join(f"{float(v):.5f}" for v in vec.tolist()) + "]"
+
+
+class CatalogCardRecord(BaseModel):
+    """Запись эталонной карты для идемпотентного upsert в `cards_catalog`."""
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    external_id: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    set_code: str = Field(..., min_length=1)
+    set_name: str = Field(..., min_length=1)
+    card_number: str = Field(..., min_length=1)
+    language: str = Field(default="en", min_length=1)
+    rarity: str | None = None
+    is_holo: bool = False
+    reference_url: str = Field(..., min_length=1)
+    embedding: np.ndarray | None = None
+    price_raw_usd: float | None = None
+    price_psa9_usd: float | None = None
+    price_psa10_usd: float | None = None
+
+    @field_validator("embedding", mode="before")
+    @classmethod
+    def _validate_embedding(cls, value: object) -> np.ndarray | None:
+        if value is None:
+            return None
+        if isinstance(value, (np.ndarray, Sequence)) and not isinstance(value, (str, bytes)):
+            return _coerce_embedding(value)
+        raise TypeError(f"Неподдерживаемый тип embedding: {type(value)!r}")
+
+    def to_row_values(self) -> tuple[Any, ...]:
+        """Преобразует запись в кортеж значений для многострочного INSERT."""
+        emb_literal = format_vector_literal(self.embedding) if self.embedding is not None else None
+        return (
+            self.external_id,
+            self.name,
+            self.set_code,
+            self.set_name,
+            self.card_number,
+            self.language,
+            self.rarity,
+            self.is_holo,
+            self.reference_url,
+            emb_literal,
+            self.price_raw_usd,
+            self.price_psa9_usd,
+            self.price_psa10_usd,
+        )
+
+
+def register_pgvector(conn: psycopg.Connection[Any]) -> None:
+    """Регистрирует типы pgvector для соединения psycopg."""
+    register_vector(conn)
+
+
+def distance_to_confidence(cosine_distance: float) -> float:
+    """Конвертирует косинусное расстояние pgvector (`<=>`) в уверенность [0.0, 1.0]."""
+    dist = float(cosine_distance)
+    if not math.isfinite(dist):
+        return 0.0
+    return max(0.0, min(1.0, 1.0 - dist))
+
+
+def fetch_existing_external_ids(
+    conn: psycopg.Connection[Any],
+    external_ids: Sequence[str] | None = None,
+    require_embedding: bool = True,
+) -> set[str]:
+    """Возвращает множество `external_id`, уже загруженных в `cards_catalog`."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if require_embedding:
+        clauses.append("embedding IS NOT NULL")
+    if external_ids is not None:
+        if not external_ids:
+            return set()
+        clauses.append("external_id = ANY(%s)")
+        params.append(list(external_ids))
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT external_id FROM cards_catalog {where_sql}"
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def count_catalog_cards(
+    conn: psycopg.Connection[Any],
+    with_embedding_only: bool = True,
+) -> int:
+    """Возвращает количество записей в `cards_catalog`."""
+    where_sql = "WHERE embedding IS NOT NULL" if with_embedding_only else ""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT COUNT(*) FROM cards_catalog {where_sql}")
+        row = cur.fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _build_multirow_upsert_sql(row_count: int) -> str:
+    cols = ", ".join(_INSERT_COLUMNS)
+    placeholders = ", ".join([_ROW_PLACEHOLDER] * row_count)
+    return f"INSERT INTO cards_catalog ({cols}) VALUES {placeholders} {_ON_CONFLICT_UPDATE}"
+
+
+def _execute_upsert_chunk(
+    conn: psycopg.Connection[Any],
+    chunk: Sequence[CatalogCardRecord],
+) -> None:
+    sql = _build_multirow_upsert_sql(len(chunk))
+    flat_params: list[Any] = []
+    for record in chunk:
+        flat_params.extend(record.to_row_values())
+    with conn.cursor() as cur:
+        cur.execute(sql, flat_params)
+    conn.commit()
+
+
+def upsert_cards_batch(
+    conn: psycopg.Connection[Any],
+    records: Sequence[CatalogCardRecord],
+    batch_size: int = 200,
+    register: bool = True,
+    connection_factory: Callable[[], psycopg.Connection[Any]] | None = None,
+    fallback_subchunk_size: int = 1,
+) -> int:
+    """Батчевый идемпотентный upsert карт и эмбеддингов в `cards_catalog`."""
+    if batch_size <= 0:
+        raise ValueError("batch_size должен быть положительным целым числом.")
+    if not records:
+        return 0
+
+    if register:
+        register_pgvector(conn)
+
+    total = 0
+    prefer_fresh_subchunks = False
+    for start in range(0, len(records), batch_size):
+        chunk = records[start : start + batch_size]
+        if prefer_fresh_subchunks and connection_factory is not None:
+            for sub_start in range(0, len(chunk), fallback_subchunk_size):
+                subchunk = chunk[sub_start : sub_start + fallback_subchunk_size]
+                with connection_factory() as fresh_conn:
+                    _execute_upsert_chunk(fresh_conn, subchunk)
+            total += len(chunk)
+            continue
+
+        try:
+            _execute_upsert_chunk(conn, chunk)
+        except psycopg.OperationalError:
+            if connection_factory is None:
+                raise
+            prefer_fresh_subchunks = True
+            # При ограничении TLS/pooler отправляем мини-чанки без лишнего register_vector roundtrip
+            for sub_start in range(0, len(chunk), fallback_subchunk_size):
+                subchunk = chunk[sub_start : sub_start + fallback_subchunk_size]
+                with connection_factory() as fresh_conn:
+                    _execute_upsert_chunk(fresh_conn, subchunk)
+        total += len(chunk)
+    return total
+
+
+def search_similar_cards(
+    conn: psycopg.Connection[Any],
+    query_embedding: Sequence[float] | np.ndarray,
+    top_k: int = 5,
+    language: str | None = None,
+    set_code: str | None = None,
+    register: bool = True,
+    ef_search: int | None = None,
+) -> list[IdentifiedCard]:
+    """Ищет ближайшие карты в `cards_catalog` по косинусному расстоянию (`<=>`)."""
+    if top_k <= 0:
+        raise ValueError("top_k должен быть положительным целым числом.")
+    if ef_search is not None and ef_search <= 0:
+        raise ValueError("ef_search должен быть положительным целым числом.")
+
+    normalized_vec = _coerce_embedding(query_embedding)
+    if register:
+        register_pgvector(conn)
+
+    filters = ["embedding IS NOT NULL"]
+    filter_params: list[Any] = []
+    if language is not None:
+        filters.append("language = %s")
+        filter_params.append(language)
+    if set_code is not None:
+        filters.append("set_code = %s")
+        filter_params.append(set_code)
+
+    where_sql = " AND ".join(filters)
+    sql = f"""
+        WITH query_vec AS (
+            SELECT %s::vector AS target
+        )
+        SELECT
+            cards_catalog.external_id,
+            cards_catalog.name,
+            cards_catalog.set_name,
+            cards_catalog.card_number,
+            (cards_catalog.embedding <=> query_vec.target) AS cosine_distance
+        FROM cards_catalog, query_vec
+        WHERE {where_sql}
+        ORDER BY cards_catalog.embedding <=> query_vec.target ASC
+        LIMIT %s
+    """
+    params: list[Any] = [format_vector_literal(normalized_vec), *filter_params, top_k]
+
+    with conn.cursor() as cur:
+        if ef_search is not None:
+            cur.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    results: list[IdentifiedCard] = []
+    for row in rows:
+        external_id, name, set_name, card_number, cosine_distance = row
+        results.append(
+            IdentifiedCard(
+                external_id=str(external_id),
+                name=str(name),
+                set_name=str(set_name),
+                card_number=str(card_number),
+                match_confidence=distance_to_confidence(float(cosine_distance)),
+            )
+        )
+    return results
