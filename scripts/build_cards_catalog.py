@@ -74,6 +74,19 @@ SET_DIR_ALIASES: dict[str, str] = {
     "sun-moon-trainer-kit-lycanroc": "tk-sm-l",
 }
 
+# Подсеты tcgdex, чьи сканы лежат в общей папке родительского сета в cards-images
+SUBSET_DIR_ALIASES: dict[str, str] = {
+    "swsh4.5sv": "shining-fates",
+    "swsh9tg": "brilliant-stars",
+    "swsh10tg": "astral-radiance",
+    "swsh11tg": "lost-origin",
+    "swsh12tg": "silver-tempest",
+    "swsh12.5gg": "crown-zenith",
+    "cel25cc": "celebrations",
+    "exu": "unseen-forces",
+    "miscp": "miscellaneous",
+}
+
 
 @dataclass(frozen=True)
 class ParsedSet:
@@ -354,8 +367,12 @@ def _extract_image_number_tokens(filename_stem: str) -> list[str]:
     stem = filename_stem.strip()
     tokens: list[str] = []
 
-    # Pattern 1: sv3-5_en_001_std / me2-5_en_001_std / swshbsp_en_299_std
-    m_std = re.search(r"_[a-z]{2}_([A-Za-z0-9]+)_(?:std|alt|hi)$", stem, flags=re.I)
+    # Pattern 1: sv3-5_en_001_std / me2-5_en_001_std / sv1_en_001-1 / sv2_en_001 / svbsp_en_005
+    m_std = re.search(
+        r"_[a-z]{2}_([A-Za-z0-9]+)(?:-\d+)?(?:_(?:std|alt|hi))?$",
+        stem,
+        flags=re.I,
+    )
     if m_std:
         tokens.append(m_std.group(1))
 
@@ -374,10 +391,18 @@ def _extract_image_number_tokens(filename_stem: str) -> list[str]:
     if m_clc:
         tokens.append(m_clc.group(1))
 
-    # Pattern 5: p01-box-topper-alakazam
+    # Pattern 5: p01-box-topper-alakazam / h01-ampharos-expedition / 30th-Anniversary-Card-List-10
     m_box = re.match(r"^p(\d+)-", stem, flags=re.I)
     if m_box:
         tokens.append(m_box.group(1))
+
+    m_holo = re.match(r"^(h\d+)-", stem, flags=re.I)
+    if m_holo:
+        tokens.append(m_holo.group(1))
+
+    m_30th = re.match(r"^30th-Anniversary-Card-List-(\d+)-", stem, flags=re.I)
+    if m_30th:
+        tokens.append(m_30th.group(1))
 
     # Pattern 6: 30C+victini+013 / 30c+70+espeon
     if "+" in stem:
@@ -385,10 +410,18 @@ def _extract_image_number_tokens(filename_stem: str) -> list[str]:
             if re.fullmatch(r"[A-Za-z]{0,4}\d+[A-Za-z]{0,2}", part):
                 tokens.append(part)
 
-    # Pattern 7: abra-base-set-bs-43 / arceus-darkness-arceus-ar-ar1
-    if "-" in stem and not m_enus and not m_clc and not m_box:
+    # Pattern 7: abra-base-set-bs-43 / arceus-darkness-arceus-ar-ar1 / unown-unseen-forces-uf-a
+    if (
+        "-" in stem
+        and not m_std
+        and not m_enus
+        and not m_clc
+        and not m_box
+        and not m_holo
+        and not m_30th
+    ):
         last_part = stem.rsplit("-", 1)[-1]
-        if re.search(r"\d", last_part):
+        if re.search(r"\d", last_part) or (len(last_part) == 1 and last_part.isalpha()):
             tokens.append(last_part)
 
     return tokens
@@ -414,8 +447,11 @@ def index_local_image_sets(
                 by_slug.setdefault(key, []).append(pset)
 
     matched: dict[str, Path] = {}
+    dir_by_slug: dict[str, Path] = {}
     for img_dir in image_dirs:
         dir_slug = slugify(img_dir.name)
+        if dir_slug:
+            dir_by_slug.setdefault(dir_slug, img_dir)
         alias_code = SET_DIR_ALIASES.get(dir_slug)
         if alias_code and alias_code.lower() in by_code:
             matched.setdefault(by_code[alias_code.lower()].set_code, img_dir)
@@ -431,6 +467,12 @@ def index_local_image_sets(
                 key=lambda s: (s.set_code.endswith("-fr"), -s.official_count),
             )[0]
             matched.setdefault(preferred.set_code, img_dir)
+
+    for subset_code, folder_slug in SUBSET_DIR_ALIASES.items():
+        pset_opt = by_code.get(subset_code.lower())
+        target_dir = dir_by_slug.get(folder_slug)
+        if pset_opt is not None and target_dir is not None:
+            matched.setdefault(pset_opt.set_code, target_dir)
     return matched
 
 
