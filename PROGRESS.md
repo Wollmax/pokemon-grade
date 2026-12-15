@@ -19,7 +19,7 @@
 | `[x]` | Описать правила агентов (`AGENTS.md`) и роли (`ROLES_AND_TASKS.md`) | Lead (Ты) | init |
 | `[x]` | Создать схему БД (`db/schema.sql`) и контракты (`shared/contracts.py`) | Lead (Ты) | init |
 | `[x]` | Подготовить дорожную карту (`ROADMAP.md`) и трекер (`PROGRESS.md`) | Lead (Ты) | init |
-| `[/]` | Создать GitHub-репозиторий, запушить стартовые файлы, защитить `main` | Lead (Ты) | init (осталось защитить `main` на GitHub) |
+| `[x]` | Создать GitHub-репозиторий, запушить стартовые файлы, защитить `main` | Lead (Ты) | init |
 | `[x]` | Добавить `docker-compose.yml` (Postgres + `pgvector`) и `pyproject.toml` | Lead (Ты) | init |
 | `[x]` | Поднять бакет `pokegrader-storage` в Backblaze B2 (ключи `pokegrader-lead` / `pokegrader-worker`) и БД в Supabase, выдать доступы обоим участникам | Lead (Ты) | feat/storage-and-infra-check |
 | `[ ]` | Скачать стартовые открытые датасеты (Roboflow / Kaggle) и проверить качество | Worker (Друг) | — |
