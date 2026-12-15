@@ -6,26 +6,25 @@
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import Dict, List, Optional
-from pydantic import BaseModel, Field, model_validator
+from enum import StrEnum
 
+from pydantic import BaseModel, Field, model_validator
 
 SCHEMA_VERSION = "1.0.0"
 
 
-class CardSide(str, Enum):
+class CardSide(StrEnum):
     FRONT = "front"
     BACK = "back"
 
 
-class GradingScale(str, Enum):
+class GradingScale(StrEnum):
     PSA = "PSA"
     BGS = "BGS"
     CGC = "CGC"
 
 
-class DefectType(str, Enum):
+class DefectType(StrEnum):
     WHITENING = "whitening"
     CORNER_WEAR = "corner_wear"
     EDGE_WEAR = "edge_wear"
@@ -45,7 +44,7 @@ class NormalizedBBox(BaseModel):
     y2: float = Field(..., ge=0.0, le=1.0)
 
     @model_validator(mode="after")
-    def check_order(self) -> "NormalizedBBox":
+    def check_order(self) -> NormalizedBBox:
         if self.x2 <= self.x1 or self.y2 <= self.y1:
             raise ValueError("x2 должен быть больше x1, а y2 больше y1")
         return self
@@ -58,7 +57,7 @@ class ImageQualityCheck(BaseModel):
     is_acceptable: bool
     blur_score: float = Field(..., description="Дисперсия Лапласиана (выше = резче)")
     glare_ratio: float = Field(..., ge=0.0, le=1.0, description="Доля пересвеченных пикселей")
-    rejection_reason: Optional[str] = None
+    rejection_reason: str | None = None
 
 
 class CenteringMetrics(BaseModel):
@@ -104,11 +103,11 @@ class IdentifiedCard(BaseModel):
 class GradingROI(BaseModel):
     """Экономика грейдинга (ожидаемая выгода отправки карты)."""
 
-    raw_price_usd: Optional[float] = None
-    psa9_price_usd: Optional[float] = None
-    psa10_price_usd: Optional[float] = None
+    raw_price_usd: float | None = None
+    psa9_price_usd: float | None = None
+    psa10_price_usd: float | None = None
     grading_fee_usd: float = Field(default=25.0, ge=0.0)
-    expected_value_usd: Optional[float] = None
+    expected_value_usd: float | None = None
     recommendation: str = Field(
         ...,
         description="Например: 'send_to_grade', 'sell_raw', 'insufficient_price_data'",
@@ -120,18 +119,20 @@ class GradingResult(BaseModel):
 
     schema_version: str = SCHEMA_VERSION
     scale: GradingScale = GradingScale.PSA
-    identified_card: Optional[IdentifiedCard] = None
-    quality_checks: List[ImageQualityCheck]
+    identified_card: IdentifiedCard | None = None
+    quality_checks: list[ImageQualityCheck]
     centering_front: CenteringMetrics
     centering_back: CenteringMetrics
     subgrades: SubGrades
-    defects: List[DetectedDefect] = Field(default_factory=list)
+    defects: list[DetectedDefect] = Field(default_factory=list)
     predicted_grade: float = Field(..., ge=1.0, le=10.0)
-    grade_probabilities: Dict[str, float] = Field(
+    grade_probabilities: dict[str, float] = Field(
         ...,
-        description="Распределение вероятностей по грейдам, например {'10': 0.28, '9': 0.62, '8': 0.10}",
+        description=(
+            "Распределение вероятностей по грейдам, например {'10': 0.28, '9': 0.62, '8': 0.10}"
+        ),
     )
-    roi: Optional[GradingROI] = None
+    roi: GradingROI | None = None
     model_bundle_version: str
     disclaimer: str = (
         "Предварительная оценка ИИ (pre-grading). Не гарантирует итоговый балл PSA/BGS/CGC."

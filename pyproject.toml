@@ -69,4 +69,9 @@ files = ["shared", "backend"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared*", "ml*", "backend*"]
