@@ -1,15 +1,17 @@
 # PROGRESS.md — Текущий прогресс проекта PokeGrader AI
 
 **Последнее обновление:** 2026-12-16  
-**Текущая фаза:** Фаза 0 — Фундамент и синхронизация  
-**Общий статус:** Инфраструктура **Supabase + Backblaze B2** поднята и проверена (`verify_infra.py` — `[OK]`, префиксы `datasets/` и `models/` созданы), документация и конфиги синхронизированы; Фаза 0 готова к старту Фазы 1.
+**Текущая фаза:** Фаза 1 — Данные и каталог карт  
+**Общий статус:** Реализован сквозной пайплайн `DINOv2-base` + `pgvector` (`backend/app/embeddings.py`, `backend/app/catalog.py`, `scripts/build_cards_catalog.py`), выполнен smoke-прогон 50 карт в Supabase (`Top-1: 100%`, `Top-3: 100%` на 20 аугментированных фото); остался полный прогон всего каталога.
 
 ## 1. Правило обновления этого файла
 
-После каждого смерженного Pull Request разработчик (или агент) обновляет в этом файле:
-1. Дату последнего обновления в шапке.
-2. Статус задачи (`[ ]` → `[x]`, либо `[/]` если в работе).
-3. Таблицу метрик (если завершен прогон обучения модели).
+Актуальные блокировки задач в реальном времени ведутся в **Supabase** через `python scripts/tasks.py` (`todo` → `in_progress` → `review` → `done`).
+
+После каждого смерженного Pull Request в `main` Lead-разработчик (или агент):
+1. Закрывает задачу в БД: `python scripts/tasks.py done <task_id>`.
+2. Обновляет дату в шапке этого файла.
+3. Меняет статус задачи (`[ ]` → `[x]`) и при необходимости обновляет таблицу метрик.
 
 ## 2. Текущий спринт (Фаза 0 → старт Фазы 1)
 
@@ -22,6 +24,7 @@
 | `[x]` | Создать GitHub-репозиторий, запушить стартовые файлы, защитить `main` | Lead (Ты) | init |
 | `[x]` | Добавить `docker-compose.yml` (Postgres + `pgvector`) и `pyproject.toml` | Lead (Ты) | init |
 | `[x]` | Поднять бакет `pokegrader-storage` в Backblaze B2 (ключи `pokegrader-lead` / `pokegrader-worker`) и БД в Supabase, выдать доступы обоим участникам | Lead (Ты) | feat/storage-and-infra-check |
+| `[/]` | Наполнить таблицу `cards_catalog` (`DINOv2-base` + `pgvector`, поиск `IdentifiedCard`, smoke-прогон 50 карт пройден, остался полный прогон каталога) | Lead (Ты) | feat/cards-catalog-dinov2 |
 | `[ ]` | Скачать стартовые открытые датасеты (Roboflow / Kaggle) и проверить качество | Worker (Друг) | — |
 | `[ ]` | Написать скрипт фильтрации смазанных фото (Лапласиан) в `ml/data/` | Worker (Друг) | — |
 
@@ -50,3 +53,4 @@
 - **2026-12-15:** Обучение на двух удаленных ПК разделяется по задачам/моделям (без синхронного DDP через интернет).
 - **2026-12-15:** Выбрана и зафиксирована инфраструктура Фазы 0: **Supabase** (общая БД PostgreSQL 16 + `pgvector` для обоих ПК) и **Backblaze B2** (S3-совместимое хранилище с префиксами `datasets/` и `models/` — выбран вместо Cloudflare R2, так как не требует привязки банковской карты); реализованы `shared/storage.py`, `backend/app/db.py` и `scripts/verify_infra.py`.
 - **2026-12-16:** Финально зафиксирован и синхронизирован во всех документах стек хранения и БД: **Supabase** (PostgreSQL 16 + `pgvector`, Session pooler, порт `5432`, IPv4, `?sslmode=require`; `docker-compose.yml` как опциональный резерв для локальных тестов) и **Backblaze B2** (приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`). Синхронизированы правила в `PROMPT_BUILDER.md` и `WORKFLOW_GIT.md`.
+- **2026-12-16:** Для каталога карт (`cards_catalog`) выбрана загрузка `DINOv2-base` (`dinov2_vitb14`, 768-dim) через `torch.hub` (`facebookresearch/dinov2`) с собственным PIL/NumPy-препроцессингом (`224×224` bicubic, L2-нормализация, `AMP fp16/bf16` на CUDA и fallback на CPU). Локальный каталог парсится напрямую из TypeScript-файлов `data/raw/tcgdex-cards-database/data/` и сопоставляется со сканами в `data/raw/cards-images/` (по `set_code`, алиасам промо/китов и каноническим номерам карт) с опциональным фоллбеком на TCGdex REST API; поиск в `pgvector` использует CTE с одним векторным параметром и индексом `idx_cards_catalog_embedding` (`HNSW`), а upsert — многострочный `INSERT ... ON CONFLICT (external_id) DO UPDATE` с `prepare_threshold=None` и безопасным переподключением под ограничениями удаленного Supabase pooler.

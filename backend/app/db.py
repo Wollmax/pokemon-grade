@@ -55,9 +55,9 @@ def get_db_connection(
     database_url: str | None = None,
     connect_timeout: int = 5,
 ) -> psycopg.Connection[Any]:
-    """Открывает синхронное соединение psycopg с PostgreSQL."""
+    """Открывает синхронное соединение psycopg с PostgreSQL (совместимо с Supabase pooler)."""
     dsn = database_url or load_database_settings().database_url
-    return psycopg.connect(dsn, connect_timeout=connect_timeout)
+    return psycopg.connect(dsn, connect_timeout=connect_timeout, prepare_threshold=None)
 
 
 def check_db_health(
