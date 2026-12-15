@@ -18,8 +18,8 @@
 ## 3. Технический стек
 
 - **Язык:** Python 3.11+ (строгая типизация, `ruff` + `mypy`).
-- **База данных:** PostgreSQL 16+ с расширением `pgvector` (локально через Docker Compose или облачный Supabase).
-- **Хранилище фото и весов:** Cloudflare R2 / AWS S3 (+ DVC или приватный Hugging Face Hub).
+- **База данных:** облачный **Supabase** (PostgreSQL 16+ с расширением `pgvector`, подключение через Session pooler, порт `5432`, IPv4, `?sslmode=require`). Локальный `docker-compose.yml` остается как опциональный резерв для локальных тестов.
+- **Хранилище фото и весов:** **Backblaze B2** (S3-совместимое хранилище, приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`; возможная альтернатива — Cloudflare R2 / AWS S3). (+ DVC или приватный Hugging Face Hub при необходимости).
 - **Инференс:** `onnxruntime`, `opencv-python-headless`, `FastAPI`.
 - **Обучение:** PyTorch 2.x, Ultralytics (`YOLOv11`), `LightGBM`.
 

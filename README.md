@@ -11,10 +11,10 @@ poke-grader/
 ├── ROLES_AND_TASKS.md          # Распределение ролей и план MVP на 4 недели
 ├── README.md                   # Этот файл
 ├── .gitignore                  # Исключает фото, веса (.pt/.onnx) и .env
-├── .env.example                # Шаблон переменных окружения (DATABASE_URL, R2_*)
+├── .env.example                # Шаблон переменных окружения (DATABASE_URL, S3_*)
 ├── pyproject.toml              # Зависимости, настройки ruff / mypy / pytest
 ├── db/
-│   └── schema.sql              # Схема PostgreSQL 16 + pgvector (Docker / Supabase)
+│   └── schema.sql              # Схема PostgreSQL 16 + pgvector (Supabase / резервный Docker)
 ├── shared/
 │   ├── __init__.py
 │   └── contracts.py            # Жесткий Pydantic-контракт (ML <-> Backend)
@@ -23,7 +23,7 @@ poke-grader/
 │   ├── data/                   # Скрипты сбора, фильтрации и конвертации разметки
 │   ├── geometry/               # OpenCV гомография, расчет центровки, нарезка кропов
 │   ├── train/                  # Скрипты обучения YOLOv11-seg, YOLOv11m, LightGBM
-│   └── export/                 # Конвертация весов в ONNX и загрузка в R2/S3
+│   └── export/                 # Конвертация весов в ONNX и загрузка в Backblaze B2 (S3)
 ├── backend/
 │   └── app/
 │       ├── main.py             # FastAPI точка входа
@@ -38,8 +38,8 @@ poke-grader/
 ## Быстрый старт (первые 3 шага)
 
 1. **Инициализация репозитория:** создайте приватный репозиторий на GitHub, положите в корень `AGENTS.md`, `ARCHITECTURE.md`, `ROLES_AND_TASKS.md` и `README.md`, в `db/` — `schema.sql`, в `shared/` — `contracts.py`. Включите обязательный Pull Request для мерджа в `main`.
-2. **База данных (PostgreSQL + `pgvector`):** поднимите локально через Docker (`pgvector/pgvector:pg16`) или создайте бесплатный проект в **Supabase** и выполните `db/schema.sql`.
-3. **Хранилище фото и весов:** создайте бакет в **Cloudflare R2** (или AWS S3) с папками `datasets/` и `models/` для хранения картинок и скомпилированных `.onnx` файлов.
+2. **База данных (PostgreSQL + `pgvector`):** основной провайдер — облачный **Supabase** (подключение через Session pooler, порт `5432`, IPv4, `?sslmode=require`), где выполняется `db/schema.sql`. Локальный `docker-compose.yml` (`pgvector/pgvector:pg16`) остаётся как опциональный резерв для локальных тестов.
+3. **Хранилище фото и весов (S3):** приватный бакет `pokegrader-storage` в **Backblaze B2** (10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`) с префиксами `datasets/` и `models/` для картинок и скомпилированных `.onnx` файлов (см. `docs/STORAGE_SETUP.md`; в качестве альтернативы возможны Cloudflare R2 / AWS S3).
 
 ## Рекомендуемый `.gitignore`
 

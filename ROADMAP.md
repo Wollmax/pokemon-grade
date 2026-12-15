@@ -9,10 +9,10 @@
 - [x] Спроектировать архитектуру v1 (`ARCHITECTURE.md`), правила (`AGENTS.md`), распределение ролей (`ROLES_AND_TASKS.md`)
 - [x] Зафиксировать единый Pydantic-контракт (`shared/contracts.py`) и схему БД (`db/schema.sql`)
 - [ ] Создать приватный репозиторий на GitHub, защитить ветку `main` (только через PR)
-- [x] Добавить `docker-compose.yml` (PostgreSQL 16 + `pgvector`), `pyproject.toml` (`ruff`, `mypy`, `pytest`), `.gitignore`, `.env.example`
-- [x] Поднять объектное хранилище (Backblaze B2 / Cloudflare R2 / AWS S3) с префиксами `datasets/` и `models/` и настроить общую БД (Supabase)
+- [x] Добавить `docker-compose.yml` (опциональный локальный резерв PostgreSQL 16 + `pgvector`), `pyproject.toml` (`ruff`, `mypy`, `pytest`), `.gitignore`, `.env.example`
+- [x] Поднять объектное хранилище **Backblaze B2** (приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, префиксы `datasets/` и `models/`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`) и настроить общую БД **Supabase** (PostgreSQL 16 + `pgvector`, Session pooler, порт `5432`, IPv4, `?sslmode=require`)
 
-**Критерий готовности:** оба участника клонируют репо, запускают `pytest` и подключаются к БД и R2/S3 без ручных правок.
+**Критерий готовности:** оба участника клонируют репо, запускают `pip install -e ".[dev,backend]"`, `pytest` и подключаются к **Supabase** и **Backblaze B2** без ручных правок.
 
 ## Фаза 1 — Данные и каталог карт (Неделя 1)
 
