@@ -9,8 +9,8 @@
 - [x] Спроектировать архитектуру v1 (`ARCHITECTURE.md`), правила (`AGENTS.md`), распределение ролей (`ROLES_AND_TASKS.md`)
 - [x] Зафиксировать единый Pydantic-контракт (`shared/contracts.py`) и схему БД (`db/schema.sql`)
 - [ ] Создать приватный репозиторий на GitHub, защитить ветку `main` (только через PR)
-- [ ] Добавить `docker-compose.yml` (PostgreSQL 16 + `pgvector`), `pyproject.toml` (`ruff`, `mypy`, `pytest`), `.gitignore`, `.env.example`
-- [ ] Поднять объектное хранилище (Cloudflare R2 или AWS S3) с префиксами `datasets/` и `models/`
+- [x] Добавить `docker-compose.yml` (PostgreSQL 16 + `pgvector`), `pyproject.toml` (`ruff`, `mypy`, `pytest`), `.gitignore`, `.env.example`
+- [x] Поднять объектное хранилище (Backblaze B2 / Cloudflare R2 / AWS S3) с префиксами `datasets/` и `models/` и настроить общую БД (Supabase)
 
 **Критерий готовности:** оба участника клонируют репо, запускают `pytest` и подключаются к БД и R2/S3 без ручных правок.
 
