@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -133,25 +135,29 @@ def fetch_existing_external_ids(
     conn: psycopg.Connection[Any],
     external_ids: Sequence[str] | None = None,
     require_embedding: bool = True,
+    chunk_size: int = 500,
 ) -> set[str]:
     """Возвращает множество `external_id`, уже загруженных в `cards_catalog`."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if require_embedding:
-        clauses.append("embedding IS NOT NULL")
-    if external_ids is not None:
-        if not external_ids:
-            return set()
-        clauses.append("external_id = ANY(%s)")
-        params.append(list(external_ids))
+    if external_ids is not None and not external_ids:
+        return set()
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT external_id FROM cards_catalog {where_sql}"
+    if external_ids is None:
+        where_sql = "WHERE embedding IS NOT NULL" if require_embedding else ""
+        sql = f"SELECT external_id FROM cards_catalog {where_sql}"
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = cur.fetchall()
+        return {str(row[0]) for row in rows}
 
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-    return {str(row[0]) for row in rows}
+    found: set[str] = set()
+    where_prefix = "embedding IS NOT NULL AND " if require_embedding else ""
+    sql = f"SELECT external_id FROM cards_catalog WHERE {where_prefix}external_id = ANY(%s)"
+    for start in range(0, len(external_ids), chunk_size):
+        batch = list(external_ids[start : start + chunk_size])
+        with conn.cursor() as cur:
+            cur.execute(sql, (batch,))
+            found.update(str(row[0]) for row in cur.fetchall())
+    return found
 
 
 def count_catalog_cards(
@@ -185,19 +191,106 @@ def _execute_upsert_chunk(
     conn.commit()
 
 
+def _execute_upsert_chunk_with_retry(
+    connection_factory: Callable[[], psycopg.Connection[Any]],
+    chunk: Sequence[CatalogCardRecord],
+    max_retries: int = 3,
+    retry_backoff_sec: float = 0.5,
+) -> None:
+    """Выполняет upsert чанка через новое соединение с экспоненциальным backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            with connection_factory() as fresh_conn:
+                _execute_upsert_chunk(fresh_conn, chunk)
+            return
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries and retry_backoff_sec > 0:
+                time.sleep(retry_backoff_sec * (attempt + 1))
+
+    if len(chunk) > 1:
+        mid = len(chunk) // 2
+        _execute_upsert_chunk_with_retry(
+            connection_factory,
+            chunk[:mid],
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+        )
+        _execute_upsert_chunk_with_retry(
+            connection_factory,
+            chunk[mid:],
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+        )
+        return
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def _upload_subchunks_with_retry(
+    connection_factory: Callable[[], psycopg.Connection[Any]],
+    records: Sequence[CatalogCardRecord],
+    subchunk_size: int,
+    max_retries: int,
+    retry_backoff_sec: float,
+    max_workers: int,
+) -> int:
+    """Загружает записи мини-чанками через свежие соединения (при необходимости параллельно)."""
+    subchunks = [
+        records[start : start + subchunk_size] for start in range(0, len(records), subchunk_size)
+    ]
+
+    def _upload_one(subchunk: Sequence[CatalogCardRecord]) -> int:
+        _execute_upsert_chunk_with_retry(
+            connection_factory,
+            subchunk,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+        )
+        return len(subchunk)
+
+    if max_workers > 1 and len(subchunks) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(subchunks))) as pool:
+            return sum(pool.map(_upload_one, subchunks))
+    return sum(_upload_one(subchunk) for subchunk in subchunks)
+
+
 def upsert_cards_batch(
-    conn: psycopg.Connection[Any],
+    conn: psycopg.Connection[Any] | None,
     records: Sequence[CatalogCardRecord],
     batch_size: int = 200,
     register: bool = True,
     connection_factory: Callable[[], psycopg.Connection[Any]] | None = None,
     fallback_subchunk_size: int = 1,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 0.5,
+    prefer_fresh_connections: bool = False,
+    max_workers: int = 1,
 ) -> int:
     """Батчевый идемпотентный upsert карт и эмбеддингов в `cards_catalog`."""
     if batch_size <= 0:
         raise ValueError("batch_size должен быть положительным целым числом.")
+    if fallback_subchunk_size <= 0:
+        raise ValueError("fallback_subchunk_size должен быть положительным целым числом.")
+    if max_workers <= 0:
+        raise ValueError("max_workers должен быть положительным целым числом.")
     if not records:
         return 0
+
+    if prefer_fresh_connections and connection_factory is not None:
+        return _upload_subchunks_with_retry(
+            connection_factory=connection_factory,
+            records=records,
+            subchunk_size=fallback_subchunk_size,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+            max_workers=max_workers,
+        )
+
+    if conn is None:
+        raise ValueError("conn обязателен, если не используется prefer_fresh_connections.")
 
     if register:
         register_pgvector(conn)
@@ -207,25 +300,32 @@ def upsert_cards_batch(
     for start in range(0, len(records), batch_size):
         chunk = records[start : start + batch_size]
         if prefer_fresh_subchunks and connection_factory is not None:
-            for sub_start in range(0, len(chunk), fallback_subchunk_size):
-                subchunk = chunk[sub_start : sub_start + fallback_subchunk_size]
-                with connection_factory() as fresh_conn:
-                    _execute_upsert_chunk(fresh_conn, subchunk)
-            total += len(chunk)
+            total += _upload_subchunks_with_retry(
+                connection_factory=connection_factory,
+                records=chunk,
+                subchunk_size=fallback_subchunk_size,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+                max_workers=max_workers,
+            )
             continue
 
         try:
             _execute_upsert_chunk(conn, chunk)
-        except psycopg.OperationalError:
+            total += len(chunk)
+        except (psycopg.OperationalError, psycopg.InterfaceError):
             if connection_factory is None:
                 raise
             prefer_fresh_subchunks = True
-            # При ограничении TLS/pooler отправляем мини-чанки без лишнего register_vector roundtrip
-            for sub_start in range(0, len(chunk), fallback_subchunk_size):
-                subchunk = chunk[sub_start : sub_start + fallback_subchunk_size]
-                with connection_factory() as fresh_conn:
-                    _execute_upsert_chunk(fresh_conn, subchunk)
-        total += len(chunk)
+            # При ограничении TLS/pooler отправляем мини-чанки с ретраями и адаптивным дроблением
+            total += _upload_subchunks_with_retry(
+                connection_factory=connection_factory,
+                records=chunk,
+                subchunk_size=fallback_subchunk_size,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+                max_workers=max_workers,
+            )
     return total
 
 

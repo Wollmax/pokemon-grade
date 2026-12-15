@@ -20,7 +20,9 @@ from backend.app.catalog import (
 )
 from backend.app.embeddings import DINOV2_BASE_DIM, DINOv2Embedder, l2_normalize
 from scripts.build_cards_catalog import (
+    ParsedCard,
     collect_local_catalog_cards,
+    embed_cards_resilient,
     parse_tcgdex_card,
     parse_tcgdex_set,
     strip_ts_comments,
@@ -362,3 +364,201 @@ def test_ts_parser_and_local_image_matching(tmp_path: Path) -> None:
     assert metrics.sample_size == 1
     assert metrics.top1_accuracy == 1.0
     assert metrics.top3_accuracy == 1.0
+
+
+def test_upsert_cards_batch_retries_and_halves_subchunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    monkeypatch.setattr(catalog_mod, "register_vector", lambda _conn: None)
+    failing_conn = _make_mock_conn()
+    failing_conn.cursor.return_value.__enter__.return_value.execute.side_effect = (
+        psycopg.InterfaceError("closed")
+    )
+
+    attempts = 0
+
+    def make_flaky_conn() -> MagicMock:
+        nonlocal attempts
+        attempts += 1
+        conn = _make_mock_conn()
+        cur = conn.cursor.return_value.__enter__.return_value
+
+        def execute_side_effect(sql: str, params: list[object]) -> None:
+            # 2-строчные вставки всегда падают (имитация statement_timeout),
+            # а одиночные вставки падают только на самой первой попытке
+            if sql.count("%s::vector") > 1 or attempts == 4:
+                raise psycopg.OperationalError("timeout")
+
+        cur.execute.side_effect = execute_side_effect
+        return conn
+
+    vec = np.ones(DINOV2_BASE_DIM, dtype=np.float32)
+    records = [
+        CatalogCardRecord(
+            external_id=f"base1-{idx}",
+            name=f"Card {idx}",
+            set_code="base1",
+            set_name="Base Set",
+            card_number=f"{idx}/102",
+            reference_url=f"cards/{idx}.jpg",
+            embedding=vec,
+        )
+        for idx in (1, 2)
+    ]
+
+    written = upsert_cards_batch(
+        failing_conn,
+        records,
+        batch_size=2,
+        register=False,
+        connection_factory=make_flaky_conn,
+        fallback_subchunk_size=2,
+        max_retries=2,
+        retry_backoff_sec=0.0,
+    )
+    assert written == 2
+    assert attempts >= 4
+
+
+def test_embed_cards_resilient_skips_corrupt_images(tmp_path: Path) -> None:
+    valid_path = tmp_path / "good.jpg"
+    corrupt_path = tmp_path / "bad.jpg"
+    Image.new("RGB", (60, 84), color=(20, 120, 200)).save(valid_path)
+    corrupt_path.write_bytes(b"not-an-image")
+
+    cards = [
+        ParsedCard(
+            external_id="base1-1",
+            local_id="1",
+            name="Alakazam",
+            set_code="base1",
+            set_name="Base Set",
+            card_number="1/102",
+            language="en",
+            rarity="Rare",
+            is_holo=True,
+            image_path=valid_path,
+            reference_url="good.jpg",
+        ),
+        ParsedCard(
+            external_id="base1-2",
+            local_id="2",
+            name="Blastoise",
+            set_code="base1",
+            set_name="Base Set",
+            card_number="2/102",
+            language="en",
+            rarity="Rare",
+            is_holo=True,
+            image_path=corrupt_path,
+            reference_url="bad.jpg",
+        ),
+    ]
+
+    embedder = DINOv2Embedder(model=_FakeDINOv2(), device="cpu", batch_size=2)
+    valid_cards, vectors, skipped = embed_cards_resilient(embedder, cards, batch_size=2)
+    assert [c.external_id for c in valid_cards] == ["base1-1"]
+    assert vectors.shape == (1, DINOV2_BASE_DIM)
+    assert len(skipped) == 1
+    assert skipped[0][0] == "base1-2"
+
+    # Ошибка размерности модели не должна маскироваться под битое изображение
+    bad_dim_embedder = DINOv2Embedder(model=_FakeDINOv2(out_dim=384), device="cpu", batch_size=2)
+    with pytest.raises(ValueError, match="768"):
+        embed_cards_resilient(bad_dim_embedder, [cards[0]], batch_size=2)
+
+
+def test_verify_catalog_search_handles_corrupt_and_reconnects(tmp_path: Path) -> None:
+    import psycopg
+
+    good_path = tmp_path / "good.jpg"
+    bad_path = tmp_path / "bad.jpg"
+    Image.new("RGB", (60, 84), color=(40, 200, 90)).save(good_path)
+    bad_path.write_bytes(b"corrupt")
+
+    cards = [
+        ParsedCard(
+            external_id="base1-1",
+            local_id="1",
+            name="Alakazam",
+            set_code="base1",
+            set_name="Base Set",
+            card_number="1/102",
+            language="en",
+            rarity="Rare",
+            is_holo=True,
+            image_path=good_path,
+        ),
+        ParsedCard(
+            external_id="base1-2",
+            local_id="2",
+            name="Blastoise",
+            set_code="base1",
+            set_name="Base Set",
+            card_number="2/102",
+            language="en",
+            rarity="Rare",
+            is_holo=True,
+            image_path=bad_path,
+        ),
+    ]
+
+    failing_conn = _make_mock_conn()
+    failing_conn.cursor.return_value.__enter__.return_value.execute.side_effect = (
+        psycopg.OperationalError("pooler reset")
+    )
+    recovered_conn = _make_mock_conn(
+        fetchall_rows=[("base1-1", "Alakazam", "Base Set", "1/102", 0.04)]
+    )
+
+    embedder = DINOv2Embedder(model=_FakeDINOv2(), device="cpu", batch_size=2)
+    metrics = verify_catalog_search(
+        conn=failing_conn,
+        embedder=embedder,
+        cards=cards,
+        sample_size=1,
+        seed=42,
+        connection_factory=lambda: recovered_conn,
+    )
+    assert metrics.sample_size == 1
+    assert metrics.top1_hits == 1
+    assert metrics.top3_hits == 1
+    assert recovered_conn.__exit__.call_count == 1
+
+
+def test_upsert_cards_batch_prefer_fresh_connections_parallel() -> None:
+    fresh_conns: list[MagicMock] = []
+
+    def make_fresh_conn() -> MagicMock:
+        conn = _make_mock_conn()
+        fresh_conns.append(conn)
+        return conn
+
+    vec = np.ones(DINOV2_BASE_DIM, dtype=np.float32)
+    records = [
+        CatalogCardRecord(
+            external_id=f"base1-{idx}",
+            name=f"Card {idx}",
+            set_code="base1",
+            set_name="Base Set",
+            card_number=f"{idx}/102",
+            reference_url=f"cards/{idx}.jpg",
+            embedding=vec,
+        )
+        for idx in range(5)
+    ]
+
+    written = upsert_cards_batch(
+        None,
+        records,
+        batch_size=10,
+        register=False,
+        connection_factory=make_fresh_conn,
+        fallback_subchunk_size=2,
+        prefer_fresh_connections=True,
+        max_workers=2,
+    )
+    assert written == 5
+    assert len(fresh_conns) == 3

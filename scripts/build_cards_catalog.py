@@ -8,7 +8,7 @@ import random
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
@@ -33,7 +33,7 @@ from backend.app.catalog import (  # noqa: E402
     upsert_cards_batch,
 )
 from backend.app.db import get_db_connection, load_database_settings  # noqa: E402
-from backend.app.embeddings import DINOv2Embedder  # noqa: E402
+from backend.app.embeddings import DINOV2_BASE_DIM, DINOv2Embedder  # noqa: E402
 
 DEFAULT_TCGDEX_DIR = REPO_ROOT / "data" / "raw" / "tcgdex-cards-database" / "data"
 DEFAULT_IMAGES_DIR = REPO_ROOT / "data" / "raw" / "cards-images"
@@ -720,6 +720,72 @@ def augment_card_image(image: Image.Image, rng: random.Random) -> Image.Image:
         return reopened.convert("RGB")
 
 
+def embed_cards_resilient(
+    embedder: DINOv2Embedder,
+    cards: Sequence[ParsedCard],
+    batch_size: int | None = None,
+) -> tuple[list[ParsedCard], np.ndarray, list[tuple[str, str]]]:
+    """Извлекает эмбеддинги для батча карт, безопасно пропуская битые изображения."""
+    if not cards:
+        return [], np.empty((0, DINOV2_BASE_DIM), dtype=np.float32), []
+
+    img_paths: list[Path] = []
+    for card in cards:
+        if card.image_path is None:
+            raise RuntimeError("Обнаружена запись без локального пути изображения.")
+        img_paths.append(card.image_path)
+
+    try:
+        vectors = embedder.embed_images(img_paths, batch_size=batch_size)
+        return list(cards), vectors, []
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as batch_exc:
+        # Не глотаем ошибки размерности модели, проверяем декодирование файлов по одному
+        valid_cards: list[ParsedCard] = []
+        valid_images: list[Image.Image] = []
+        skipped: list[tuple[str, str]] = []
+        for card, img_path in zip(cards, img_paths, strict=True):
+            try:
+                with Image.open(img_path) as img:
+                    img.load()
+                    valid_images.append(img.convert("RGB"))
+                valid_cards.append(card)
+            except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as img_exc:
+                skipped.append((card.external_id, f"{img_path}: {img_exc}"))
+
+        if not skipped:
+            # Все файлы открылись корректно — ошибка не в битом файле (напр. shape mismatch)
+            raise batch_exc
+
+        if not valid_cards:
+            return [], np.empty((0, DINOV2_BASE_DIM), dtype=np.float32), skipped
+
+        vectors = embedder.embed_images(valid_images, batch_size=batch_size)
+        return valid_cards, vectors, skipped
+
+
+def _search_fresh_with_retry(
+    connection_factory: Callable[[], psycopg.Connection[Any]],
+    query_vec: np.ndarray,
+    top_k: int,
+    max_retries: int = 3,
+) -> tuple[list[Any], float]:
+    """Выполняет `search_similar_cards` в новом соединении с ретраями и замером времени."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            with connection_factory() as qconn:
+                t0 = time.perf_counter()
+                hits = search_similar_cards(qconn, query_vec, top_k=top_k, register=False)
+                return hits, (time.perf_counter() - t0) * 1000.0
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(0.5 * (attempt + 1))
+
+    assert last_exc is not None
+    raise last_exc
+
+
 def verify_catalog_search(
     conn: Any,
     embedder: DINOv2Embedder,
@@ -727,6 +793,7 @@ def verify_catalog_search(
     sample_size: int = 100,
     seed: int = 42,
     connection_factory: Callable[[], psycopg.Connection[Any]] | None = None,
+    fresh_per_query: bool = False,
 ) -> VerificationMetrics:
     """Оценивает Top-1 и Top-3 точность векторного поиска на аугментированной выборке."""
     candidates = [c for c in cards if c.image_path is not None and c.image_path.is_file()]
@@ -735,13 +802,26 @@ def verify_catalog_search(
 
     rng = random.Random(seed)
     n = min(sample_size, len(candidates))
-    chosen = rng.sample(candidates, n)
+    chosen_pool = rng.sample(candidates, n)
+    remaining_pool = [c for c in candidates if c not in set(chosen_pool)]
+    rng.shuffle(remaining_pool)
 
+    chosen: list[ParsedCard] = []
     augmented_imgs: list[Image.Image] = []
-    for card in chosen:
+    for card in chosen_pool + remaining_pool:
+        if len(chosen) >= n:
+            break
         assert card.image_path is not None
-        with Image.open(card.image_path) as img:
-            augmented_imgs.append(augment_card_image(img, rng))
+        try:
+            with Image.open(card.image_path) as img:
+                img.load()
+                augmented_imgs.append(augment_card_image(img, rng))
+            chosen.append(card)
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+            continue
+
+    if not chosen:
+        raise ValueError("Все выбранные изображения для --verify-sample оказались нечитаемыми.")
 
     query_embeddings = embedder.embed_images(augmented_imgs)
 
@@ -750,46 +830,38 @@ def verify_catalog_search(
     confidences: list[float] = []
     query_times_ms: list[float] = []
 
-    active_conn = conn
-    owns_active_conn = False
-    fresh_per_query = False
-    try:
-        for card, query_vec in zip(chosen, query_embeddings, strict=True):
-            t0 = time.perf_counter()
-            if fresh_per_query and connection_factory is not None:
-                with connection_factory() as qconn:
-                    hits = search_similar_cards(qconn, query_vec, top_k=3, register=False)
-            else:
-                try:
-                    hits = search_similar_cards(active_conn, query_vec, top_k=3, register=False)
-                except psycopg.OperationalError:
-                    if connection_factory is None:
-                        raise
-                    fresh_per_query = True
-                    if owns_active_conn:
-                        active_conn.close()
-                        owns_active_conn = False
-                    with connection_factory() as qconn:
-                        hits = search_similar_cards(qconn, query_vec, top_k=3, register=False)
-            query_times_ms.append((time.perf_counter() - t0) * 1000.0)
+    use_fresh = bool(fresh_per_query and connection_factory is not None)
+    for card, query_vec in zip(chosen, query_embeddings, strict=True):
+        if use_fresh and connection_factory is not None:
+            hits, query_ms = _search_fresh_with_retry(connection_factory, query_vec, top_k=3)
+        else:
+            try:
+                t0 = time.perf_counter()
+                hits = search_similar_cards(conn, query_vec, top_k=3, register=False)
+                query_ms = (time.perf_counter() - t0) * 1000.0
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                if connection_factory is None:
+                    raise
+                use_fresh = True
+                hits, query_ms = _search_fresh_with_retry(connection_factory, query_vec, top_k=3)
 
-            hit_ids = [h.external_id for h in hits]
-            if hit_ids and hit_ids[0] == card.external_id:
-                top1_hits += 1
-            if card.external_id in hit_ids:
-                top3_hits += 1
-            if hits:
-                confidences.append(hits[0].match_confidence)
-    finally:
-        if owns_active_conn:
-            active_conn.close()
+        query_times_ms.append(query_ms)
 
+        hit_ids = [h.external_id for h in hits]
+        if hit_ids and hit_ids[0] == card.external_id:
+            top1_hits += 1
+        if card.external_id in hit_ids:
+            top3_hits += 1
+        if hits:
+            confidences.append(hits[0].match_confidence)
+
+    total_checked = len(chosen)
     return VerificationMetrics(
-        sample_size=n,
+        sample_size=total_checked,
         top1_hits=top1_hits,
         top3_hits=top3_hits,
-        top1_accuracy=top1_hits / n,
-        top3_accuracy=top3_hits / n,
+        top1_accuracy=top1_hits / total_checked,
+        top3_accuracy=top3_hits / total_checked,
         mean_confidence=float(np.mean(confidences)) if confidences else 0.0,
         mean_query_ms=float(np.mean(query_times_ms)) if query_times_ms else 0.0,
     )
@@ -859,6 +931,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=200,
         help="Размер батча для upsert в БД.",
+    )
+    parser.add_argument(
+        "--db-subchunk-size",
+        type=int,
+        default=2,
+        help="Размер мини-чанка при фоллбеке / работе через Supabase Session pooler.",
+    )
+    parser.add_argument(
+        "--db-workers",
+        type=int,
+        default=None,
+        help="Число потоков для мини-чанкового upsert (авто: 12 для Supabase pooler).",
     )
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--amp-dtype", default="auto", choices=["auto", "fp16", "bf16"])
@@ -934,6 +1018,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     db_settings = load_database_settings()
+    is_supabase_pooler = "pooler.supabase.com" in db_settings.database_url
+    db_workers = (
+        args.db_workers if args.db_workers is not None else (12 if is_supabase_pooler else 1)
+    )
 
     def make_conn() -> psycopg.Connection[Any]:
         return get_db_connection(database_url=db_settings.database_url, connect_timeout=10)
@@ -941,55 +1029,110 @@ def main(argv: list[str] | None = None) -> int:
     existing_ids: set[str] = set()
     if args.skip_existing:
         with make_conn() as conn:
+            id_filter = [c.external_id for c in cards] if len(cards) <= 500 else None
             existing_ids = fetch_existing_external_ids(
                 conn,
-                external_ids=[c.external_id for c in cards],
+                external_ids=id_filter,
                 require_embedding=True,
             )
-        print(f"[DB]      Уже в каталоге (пропуск): {len(existing_ids)}")
+        print(f"[DB]      Уже в каталоге (пропуск): {len(existing_ids)}", flush=True)
 
     to_process = [c for c in cards if c.external_id not in existing_ids]
-    print(f"[DB]      К обработке и загрузке: {len(to_process)}")
+    print(f"[DB]      К обработке и загрузке: {len(to_process)}", flush=True)
 
     uploaded_total = 0
+    skipped_corrupt: list[tuple[str, str]] = []
     t_start = time.perf_counter()
-    if to_process:
-        all_records: list[CatalogCardRecord] = []
-        for start in range(0, len(to_process), args.batch_size):
-            chunk = to_process[start : start + args.batch_size]
-            img_paths = [c.image_path for c in chunk if c.image_path is not None]
-            if len(img_paths) != len(chunk):
-                raise RuntimeError("Обнаружена запись без локального пути изображения.")
-            vectors = embedder.embed_images(img_paths, batch_size=args.batch_size)
-            for card, img_path, vec in zip(chunk, img_paths, vectors, strict=True):
-                all_records.append(
-                    CatalogCardRecord(
-                        external_id=card.external_id,
-                        name=card.name,
-                        set_code=card.set_code,
-                        set_name=card.set_name,
-                        card_number=card.card_number,
-                        language=card.language,
-                        rarity=card.rarity,
-                        is_holo=card.is_holo,
-                        reference_url=card.reference_url or _relative_reference_url(img_path),
-                        embedding=vec,
-                    )
-                )
-        with make_conn() as conn:
-            uploaded_total = upsert_cards_batch(
-                conn,
-                all_records,
-                batch_size=args.db_batch_size,
-                register=True,
-                connection_factory=make_conn,
+    flush_size = max(args.db_batch_size * 2, args.batch_size, 128)
+    fallback_subchunk = max(1, min(args.db_batch_size, args.db_subchunk_size))
+    prefer_fresh = is_supabase_pooler
+
+    upsert_conn = make_conn() if (to_process and not prefer_fresh) else None
+    try:
+        for start in range(0, len(to_process), flush_size):
+            chunk = to_process[start : start + flush_size]
+            valid_cards, vectors, skipped = embed_cards_resilient(
+                embedder,
+                chunk,
+                batch_size=args.batch_size,
             )
-        elapsed = time.perf_counter() - t_start
-        print(f"[UPSERT]  {uploaded_total}/{len(to_process)} карт загружено ({elapsed:.1f}s)")
+            if skipped:
+                skipped_corrupt.extend(skipped)
+                for bad_id, reason in skipped:
+                    print(f"[WARN]    Пропущено битое изображение {bad_id}: {reason}", flush=True)
+            if not valid_cards:
+                continue
+
+            records = [
+                CatalogCardRecord(
+                    external_id=card.external_id,
+                    name=card.name,
+                    set_code=card.set_code,
+                    set_name=card.set_name,
+                    card_number=card.card_number,
+                    language=card.language,
+                    rarity=card.rarity,
+                    is_holo=card.is_holo,
+                    reference_url=card.reference_url or _relative_reference_url(card.image_path),  # type: ignore[arg-type]
+                    embedding=vec,
+                )
+                for card, vec in zip(valid_cards, vectors, strict=True)
+            ]
+
+            if prefer_fresh:
+                uploaded_total += upsert_cards_batch(
+                    None,
+                    records,
+                    batch_size=args.db_batch_size,
+                    register=False,
+                    connection_factory=make_conn,
+                    fallback_subchunk_size=fallback_subchunk,
+                    prefer_fresh_connections=True,
+                    max_workers=db_workers,
+                )
+            else:
+                assert upsert_conn is not None
+                if upsert_conn.closed:
+                    upsert_conn = make_conn()
+                try:
+                    uploaded_total += upsert_cards_batch(
+                        upsert_conn,
+                        records,
+                        batch_size=args.db_batch_size,
+                        register=False,
+                        connection_factory=make_conn,
+                        fallback_subchunk_size=fallback_subchunk,
+                        max_workers=db_workers,
+                    )
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    prefer_fresh = True
+                    upsert_conn.close()
+                    upsert_conn = None
+                    uploaded_total += upsert_cards_batch(
+                        None,
+                        records,
+                        batch_size=args.db_batch_size,
+                        register=False,
+                        connection_factory=make_conn,
+                        fallback_subchunk_size=fallback_subchunk,
+                        prefer_fresh_connections=True,
+                        max_workers=db_workers,
+                    )
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"[UPSERT]  {uploaded_total}/{len(to_process)} карт загружено ({elapsed:.1f}s)",
+                flush=True,
+            )
+    finally:
+        if upsert_conn is not None and not upsert_conn.closed:
+            upsert_conn.close()
+
+    if skipped_corrupt:
+        print(f"[WARN]    Всего пропущено битых изображений: {len(skipped_corrupt)}", flush=True)
 
     with make_conn() as conn:
         total_in_db = count_catalog_cards(conn, with_embedding_only=True)
-        print(f"[DB]      Всего карт с эмбеддингами в cards_catalog: {total_in_db}")
+        print(f"[DB]      Всего карт с эмбеддингами в cards_catalog: {total_in_db}", flush=True)
 
         if args.verify_sample > 0:
             register_pgvector(conn)
@@ -1000,6 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
                 sample_size=args.verify_sample,
                 seed=args.seed,
                 connection_factory=make_conn,
+                fresh_per_query=is_supabase_pooler,
             )
             print(f"[VERIFY]  {json.dumps(asdict(metrics), ensure_ascii=False)}")
             print(
