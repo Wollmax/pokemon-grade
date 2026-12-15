@@ -941,9 +941,10 @@ def main(argv: list[str] | None = None) -> int:
     existing_ids: set[str] = set()
     if args.skip_existing:
         with make_conn() as conn:
+            id_filter = [c.external_id for c in cards] if len(cards) <= 500 else None
             existing_ids = fetch_existing_external_ids(
                 conn,
-                external_ids=[c.external_id for c in cards],
+                external_ids=id_filter,
                 require_embedding=True,
             )
         print(f"[DB]      Уже в каталоге (пропуск): {len(existing_ids)}")
@@ -953,33 +954,32 @@ def main(argv: list[str] | None = None) -> int:
 
     uploaded_total = 0
     t_start = time.perf_counter()
-    if to_process:
-        all_records: list[CatalogCardRecord] = []
-        for start in range(0, len(to_process), args.batch_size):
-            chunk = to_process[start : start + args.batch_size]
-            img_paths = [c.image_path for c in chunk if c.image_path is not None]
-            if len(img_paths) != len(chunk):
-                raise RuntimeError("Обнаружена запись без локального пути изображения.")
-            vectors = embedder.embed_images(img_paths, batch_size=args.batch_size)
-            for card, img_path, vec in zip(chunk, img_paths, vectors, strict=True):
-                all_records.append(
-                    CatalogCardRecord(
-                        external_id=card.external_id,
-                        name=card.name,
-                        set_code=card.set_code,
-                        set_name=card.set_name,
-                        card_number=card.card_number,
-                        language=card.language,
-                        rarity=card.rarity,
-                        is_holo=card.is_holo,
-                        reference_url=card.reference_url or _relative_reference_url(img_path),
-                        embedding=vec,
-                    )
-                )
+    flush_size = max(args.db_batch_size, args.batch_size, 64)
+    for start in range(0, len(to_process), flush_size):
+        chunk = to_process[start : start + flush_size]
+        img_paths = [c.image_path for c in chunk if c.image_path is not None]
+        if len(img_paths) != len(chunk):
+            raise RuntimeError("Обнаружена запись без локального пути изображения.")
+        vectors = embedder.embed_images(img_paths, batch_size=args.batch_size)
+        records = [
+            CatalogCardRecord(
+                external_id=card.external_id,
+                name=card.name,
+                set_code=card.set_code,
+                set_name=card.set_name,
+                card_number=card.card_number,
+                language=card.language,
+                rarity=card.rarity,
+                is_holo=card.is_holo,
+                reference_url=card.reference_url or _relative_reference_url(img_path),
+                embedding=vec,
+            )
+            for card, img_path, vec in zip(chunk, img_paths, vectors, strict=True)
+        ]
         with make_conn() as conn:
-            uploaded_total = upsert_cards_batch(
+            uploaded_total += upsert_cards_batch(
                 conn,
-                all_records,
+                records,
                 batch_size=args.db_batch_size,
                 register=True,
                 connection_factory=make_conn,

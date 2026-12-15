@@ -133,25 +133,29 @@ def fetch_existing_external_ids(
     conn: psycopg.Connection[Any],
     external_ids: Sequence[str] | None = None,
     require_embedding: bool = True,
+    chunk_size: int = 500,
 ) -> set[str]:
     """Возвращает множество `external_id`, уже загруженных в `cards_catalog`."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if require_embedding:
-        clauses.append("embedding IS NOT NULL")
-    if external_ids is not None:
-        if not external_ids:
-            return set()
-        clauses.append("external_id = ANY(%s)")
-        params.append(list(external_ids))
+    if external_ids is not None and not external_ids:
+        return set()
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT external_id FROM cards_catalog {where_sql}"
+    if external_ids is None:
+        where_sql = "WHERE embedding IS NOT NULL" if require_embedding else ""
+        sql = f"SELECT external_id FROM cards_catalog {where_sql}"
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = cur.fetchall()
+        return {str(row[0]) for row in rows}
 
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        rows = cur.fetchall()
-    return {str(row[0]) for row in rows}
+    found: set[str] = set()
+    where_prefix = "embedding IS NOT NULL AND " if require_embedding else ""
+    sql = f"SELECT external_id FROM cards_catalog WHERE {where_prefix}external_id = ANY(%s)"
+    for start in range(0, len(external_ids), chunk_size):
+        batch = list(external_ids[start : start + chunk_size])
+        with conn.cursor() as cur:
+            cur.execute(sql, (batch,))
+            found.update(str(row[0]) for row in cur.fetchall())
+    return found
 
 
 def count_catalog_cards(
