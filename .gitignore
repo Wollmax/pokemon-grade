@@ -1,0 +1,58 @@
+# Секреты и локальные переменные
+.env
+.env.local
+.env.*.local
+
+# Датасеты, фото и видео (хранить только в Cloudflare R2 / S3)
+datasets/
+data/raw/
+data/processed/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tiff
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# Веса моделей и артефакты обучения (версионировать через R2 / HF Hub / DVC)
+*.pt
+*.pth
+*.onnx
+*.engine
+*.pkl
+*.joblib
+*.ckpt
+*.safetensors
+runs/
+wandb/
+mlruns/
+
+# Python и окружения
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# База данных и Docker
+pgdata/
+*.sqlite3
+
+# ОС и IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
