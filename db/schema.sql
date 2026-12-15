@@ -112,3 +112,23 @@ CREATE TABLE IF NOT EXISTS grading_requests (
 
 CREATE INDEX IF NOT EXISTS idx_grading_requests_created
     ON grading_requests (created_at DESC);
+
+-- 6. Координация задач между агентами (атомарная бронь через Supabase / PostgreSQL)
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id          TEXT PRIMARY KEY,                  -- например, 'phase1-laplacian-filter'
+    phase       TEXT NOT NULL,                     -- например, 'Фаза 1'
+    title       TEXT NOT NULL,
+    owner_role  TEXT NOT NULL CHECK (owner_role IN ('lead', 'worker', 'any')),
+    status      TEXT NOT NULL DEFAULT 'todo'
+                CHECK (status IN ('todo', 'in_progress', 'review', 'done')),
+    claimed_by  TEXT,                              -- например, 'lead_pc', 'worker_pc', 'chat_2'
+    branch      TEXT,                              -- например, 'ml/laplacian-filter'
+    notes       TEXT,
+    claimed_at  TIMESTAMPTZ,
+    done_at     TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_status
+    ON agent_tasks (status, owner_role);

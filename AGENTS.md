@@ -1,6 +1,6 @@
 # AGENTS.md — Единые правила для ИИ-агентов (Antigravity и DeepSeek)
 
-Этот файл — обязательная инструкция для всех ИИ-агентов в репозитории **PokeGrader AI**. Перед началом любой задачи агент обязан прочитать этот файл, `ARCHITECTURE.md` и `ROLES_AND_TASKS.md`.
+Этот файл — обязательная инструкция для всех ИИ-агентов в репозитории **PokeGrader AI**. Перед началом любой задачи агент обязан прочитать этот файл, `ARCHITECTURE.md` и `ROLES_AND_TASKS.md`, а также проверить доступность задачи через `python scripts/tasks.py list` и забронировать ее (`python scripts/tasks.py claim <id> --by <lead|worker> --branch <branch>`) до написания кода.
 
 ## 1. Роли агентов и границы доступа
 
