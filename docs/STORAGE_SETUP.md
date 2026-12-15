@@ -1,8 +1,8 @@
 # Настройка инфраструктуры: Backblaze B2 + Supabase и `.env`
 
-В проекте PokeGrader AI принят единый облачный стек на старте (без необходимости привязывать карту в Cloudflare R2 и с общей базой знаний для обоих ПК):
-- **База данных (PostgreSQL 16 + `pgvector`):** **Supabase** (общая облачная БД для Lead и Worker).
-- **Объектное хранилище (`datasets/` и `models/`):** **Backblaze B2** (S3-совместимое хранилище, 10 GB бесплатно на старте без карты).
+В проекте PokeGrader AI зафиксирован единый облачный стек:
+- **База данных (PostgreSQL 16 + `pgvector`):** облачный **Supabase** (общая БД для Lead и Worker, подключение через Session pooler, порт `5432`, IPv4, `?sslmode=require`). Локальный `docker-compose.yml` остается как опциональный резерв для локальных тестов.
+- **Объектное хранилище (`datasets/` и `models/`):** **Backblaze B2** (S3-совместимое хранилище, приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`).
 
 ---
 
@@ -11,7 +11,7 @@
 1. Создайте бесплатный проект в [Supabase](https://supabase.com/) (выберите ближайший регион, например `eu-central-1` / Frankfurt, и сохраните пароль от базы данных).
 2. Откройте в левом меню **SQL Editor** → **New query**.
 3. Скопируйте содержимое файла `db/schema.sql` из корня репозитория и нажмите **Run** — это включит расширение `vector` (`pgvector`) и создаст все 5 таблиц (`cards_catalog`, `dataset_samples`, `defect_annotations`, `model_runs`, `grading_requests`).
-4. Нажмите кнопку **Connect** в верхней панели проекта и скопируйте строку подключения для **Session Pooler** (рекомендуется для IPv4 / Windows, порт `5432`) или **Direct connection** в формате PostgreSQL URI.
+4. Нажмите кнопку **Connect** в верхней панели проекта и скопируйте строку подключения для **Session Pooler** (порт `5432`, IPv4) в формате PostgreSQL URI.
 5. Обязательно убедитесь, что в конце строки указано `?sslmode=require`, например:
    ```text
    postgresql://postgres.<PROJECT_REF>:<DB_PASSWORD>@aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require
@@ -70,7 +70,7 @@
 
 ---
 
-## Альтернативные варианты (если понадобятся позже)
-- **Локальный Docker PostgreSQL:** `docker compose up -d` и `DATABASE_URL=postgresql://pokegrader:change_me_local_dev@localhost:5432/pokegrader`.
-- **Cloudflare R2:** `S3_ENDPOINT_URL=https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, `S3_REGION=auto`.
-- **AWS S3:** оставьте `S3_ENDPOINT_URL=` пустым и укажите регион бакета (например, `S3_REGION=eu-central-1`).
+## Опциональный резерв и возможные альтернативы
+- **Локальный Docker PostgreSQL (резерв для локальных тестов):** `docker compose up -d` и `DATABASE_URL=postgresql://pokegrader:change_me_local_dev@localhost:5432/pokegrader`.
+- **Cloudflare R2 (возможная альтернатива при необходимости):** `S3_ENDPOINT_URL=https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, `S3_REGION=auto`.
+- **AWS S3 (возможная альтернатива):** оставьте `S3_ENDPOINT_URL=` пустым и укажите регион бакета (например, `S3_REGION=eu-central-1`).

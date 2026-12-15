@@ -1,8 +1,8 @@
 # PROGRESS.md — Текущий прогресс проекта PokeGrader AI
 
-**Последнее обновление:** 2026-12-15  
+**Последнее обновление:** 2026-12-16  
 **Текущая фаза:** Фаза 0 — Фундамент и синхронизация  
-**Общий статус:** Инфраструктура **Supabase + Backblaze B2** поднята и проверена (`verify_infra.py` — `[OK]`, префиксы `datasets/` и `models/` созданы); Фаза 0 готова к мерджу PR и старту Фазы 1.
+**Общий статус:** Инфраструктура **Supabase + Backblaze B2** поднята и проверена (`verify_infra.py` — `[OK]`, префиксы `datasets/` и `models/` созданы), документация и конфиги синхронизированы; Фаза 0 готова к старту Фазы 1.
 
 ## 1. Правило обновления этого файла
 
@@ -21,7 +21,7 @@
 | `[x]` | Подготовить дорожную карту (`ROADMAP.md`) и трекер (`PROGRESS.md`) | Lead (Ты) | init |
 | `[/]` | Создать GitHub-репозиторий, запушить стартовые файлы, защитить `main` | Lead (Ты) | init (осталось защитить `main` на GitHub) |
 | `[x]` | Добавить `docker-compose.yml` (Postgres + `pgvector`) и `pyproject.toml` | Lead (Ты) | init |
-| `[x]` | Поднять бакет в Backblaze B2 и БД в Supabase, выдать доступы обоим участникам | Lead (Ты) | feat/storage-and-infra-check |
+| `[x]` | Поднять бакет `pokegrader-storage` в Backblaze B2 (ключи `pokegrader-lead` / `pokegrader-worker`) и БД в Supabase, выдать доступы обоим участникам | Lead (Ты) | feat/storage-and-infra-check |
 | `[ ]` | Скачать стартовые открытые датасеты (Roboflow / Kaggle) и проверить качество | Worker (Друг) | — |
 | `[ ]` | Написать скрипт фильтрации смазанных фото (Лапласиан) в `ml/data/` | Worker (Друг) | — |
 
@@ -39,8 +39,8 @@
 
 Перед началом Фазы 1 нужно закрыть 3 организационных вопроса:
 
-1. **Где поднимаем PostgreSQL + `pgvector`?** **[Решено]** Облачный **Supabase** (общая база и векторный индекс для обоих ПК сразу; локальный Docker остается резервом для офлайн-разработки).
-2. **Где храним фото и `.onnx` веса?** **[Решено]** **Backblaze B2** (S3-совместимый бакет, 10 GB бесплатно без привязки карты — выбран вместо Cloudflare R2).
+1. **Где поднимаем PostgreSQL + `pgvector`?** `[x]` **[Решено]** Облачный **Supabase** (PostgreSQL 16 + `pgvector`, подключение через Session pooler, порт `5432`, IPv4, `?sslmode=require`). Локальный `docker-compose.yml` остается как опциональный резерв для локальных тестов.
+2. **Где храним фото и `.onnx` веса?** `[x]` **[Решено]** **Backblaze B2** (S3-совместимое хранилище, приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`; Cloudflare R2 / AWS S3 возможны только как альтернатива).
 3. **Какой API берем для рыночных цен (ROI)?** PriceCharting или JustTCG.
 
 ## 5. Журнал ключевых решений (Decision Log)
@@ -49,3 +49,4 @@
 - **2026-12-15:** Зафиксировано разделение ролей под разную мощность агентов: Lead (Antigravity + топовые модели) отвечает за архитектуру, геометрию, бэкенд и ревью; Worker (DeepSeek Flash 4.1) — за изолированные скрипты данных, обучение YOLO по YAML и тесты.
 - **2026-12-15:** Обучение на двух удаленных ПК разделяется по задачам/моделям (без синхронного DDP через интернет).
 - **2026-12-15:** Выбрана и зафиксирована инфраструктура Фазы 0: **Supabase** (общая БД PostgreSQL 16 + `pgvector` для обоих ПК) и **Backblaze B2** (S3-совместимое хранилище с префиксами `datasets/` и `models/` — выбран вместо Cloudflare R2, так как не требует привязки банковской карты); реализованы `shared/storage.py`, `backend/app/db.py` и `scripts/verify_infra.py`.
+- **2026-12-16:** Финально зафиксирован и синхронизирован во всех документах стек хранения и БД: **Supabase** (PostgreSQL 16 + `pgvector`, Session pooler, порт `5432`, IPv4, `?sslmode=require`; `docker-compose.yml` как опциональный резерв для локальных тестов) и **Backblaze B2** (приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`). Синхронизированы правила в `PROMPT_BUILDER.md` и `WORKFLOW_GIT.md`.
