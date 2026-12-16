@@ -211,6 +211,52 @@ class _LetterboxMeta:
     left: int
 
 
+def _letterbox_image(
+    image: NDArray[np.uint8],
+    target_w: int,
+    target_h: int,
+) -> tuple[NDArray[np.float32], _LetterboxMeta]:
+    """Масштабирует изображение с сохранением пропорций и паддингом (114, 114, 114)."""
+    orig_h, orig_w = image.shape[:2]
+    rgb = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2RGB)
+    scale = min(target_w / float(orig_w), target_h / float(orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    pad_w = (target_w - new_w) / 2.0
+    pad_h = (target_h - new_h) / 2.0
+    top = int(round(pad_h - 0.1))
+    bottom = target_h - new_h - top
+    left = int(round(pad_w - 0.1))
+    right = target_w - new_w - left
+
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        max(0, bottom),
+        left,
+        max(0, right),
+        cv2.BORDER_CONSTANT,
+        value=(114, 114, 114),
+    )
+    if padded.shape[0] != target_h or padded.shape[1] != target_w:
+        padded = cv2.resize(padded, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+    tensor = padded.astype(np.float32) / 255.0
+    chw = np.transpose(tensor, (2, 0, 1))
+    blob = np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+    meta = _LetterboxMeta(
+        orig_h=orig_h,
+        orig_w=orig_w,
+        new_h=new_h,
+        new_w=new_w,
+        top=max(0, top),
+        left=max(0, left),
+    )
+    return blob, meta
+
+
 class OnnxCardSegmenter:
     """`onnxruntime`-обертка для модели сегментации `segmentation.onnx`."""
 
@@ -242,46 +288,7 @@ class OnnxCardSegmenter:
         self,
         image: NDArray[np.uint8],
     ) -> tuple[NDArray[np.float32], _LetterboxMeta]:
-        orig_h, orig_w = image.shape[:2]
-        rgb = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2RGB)
-        scale = min(self.input_w / float(orig_w), self.input_h / float(orig_h))
-        new_w = max(1, int(round(orig_w * scale)))
-        new_h = max(1, int(round(orig_h * scale)))
-        resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-
-        pad_w = (self.input_w - new_w) / 2.0
-        pad_h = (self.input_h - new_h) / 2.0
-        top = int(round(pad_h - 0.1))
-        bottom = self.input_h - new_h - top
-        left = int(round(pad_w - 0.1))
-        right = self.input_w - new_w - left
-
-        padded = cv2.copyMakeBorder(
-            resized,
-            top,
-            max(0, bottom),
-            left,
-            max(0, right),
-            cv2.BORDER_CONSTANT,
-            value=(114, 114, 114),
-        )
-        if padded.shape[0] != self.input_h or padded.shape[1] != self.input_w:
-            padded = cv2.resize(
-                padded, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR
-            )
-
-        tensor = padded.astype(np.float32) / 255.0
-        chw = np.transpose(tensor, (2, 0, 1))
-        blob = np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
-        meta = _LetterboxMeta(
-            orig_h=orig_h,
-            orig_w=orig_w,
-            new_h=new_h,
-            new_w=new_w,
-            top=max(0, top),
-            left=max(0, left),
-        )
-        return blob, meta
+        return _letterbox_image(image, self.input_w, self.input_h)
 
     def _preprocess(self, image: NDArray[np.uint8]) -> NDArray[np.float32]:
         blob, _ = self._preprocess_letterbox(image)
@@ -480,18 +487,23 @@ class OnnxDefectDetector:
         self.input_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
         self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
 
+    def _preprocess_crop_letterbox(
+        self,
+        crop_img: NDArray[np.uint8],
+    ) -> tuple[NDArray[np.float32], _LetterboxMeta]:
+        return _letterbox_image(crop_img, self.input_w, self.input_h)
+
     def _preprocess_crop(self, crop_img: NDArray[np.uint8]) -> NDArray[np.float32]:
-        rgb = cv2.cvtColor(crop_img[:, :, :3], cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-        tensor = resized.astype(np.float32) / 255.0
-        chw = np.transpose(tensor, (2, 0, 1))
-        return np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+        blob, _ = self._preprocess_crop_letterbox(crop_img)
+        return blob
 
     def _parse_detections(
         self,
         raw_output: NDArray[Any],
         crop: CropRegion,
         side: CardSide,
+        *,
+        letterbox: _LetterboxMeta | None = None,
     ) -> list[DetectedDefect]:
         arr = np.asarray(raw_output)
         if arr.ndim == 3 and arr.shape[0] == 1:
@@ -504,10 +516,16 @@ class OnnxDefectDetector:
             rows = arr
         elif arr.shape[0] == 4 + len(DEFECT_CLASS_ORDER):
             preds = arr.T
-            boxes_cxcywh = preds[:, :4]
             class_scores = preds[:, 4:]
             cls_ids = np.argmax(class_scores, axis=1)
             confs = class_scores[np.arange(len(preds)), cls_ids]
+            keep = confs >= self.conf_threshold
+            if not np.any(keep):
+                return []
+            preds = preds[keep]
+            cls_ids = cls_ids[keep]
+            confs = confs[keep]
+            boxes_cxcywh = preds[:, :4]
             x1 = boxes_cxcywh[:, 0] - boxes_cxcywh[:, 2] / 2.0
             y1 = boxes_cxcywh[:, 1] - boxes_cxcywh[:, 3] / 2.0
             x2 = boxes_cxcywh[:, 0] + boxes_cxcywh[:, 2] / 2.0
@@ -516,8 +534,17 @@ class OnnxDefectDetector:
         else:
             return []
 
-        scale_x = crop.width / float(self.input_w)
-        scale_y = crop.height / float(self.input_h)
+        if letterbox is not None:
+            scale_x = float(letterbox.orig_w) / float(max(1, letterbox.new_w))
+            scale_y = float(letterbox.orig_h) / float(max(1, letterbox.new_h))
+            offset_x = float(letterbox.left)
+            offset_y = float(letterbox.top)
+        else:
+            scale_x = crop.width / float(self.input_w)
+            scale_y = crop.height / float(self.input_h)
+            offset_x = 0.0
+            offset_y = 0.0
+
         found: list[DetectedDefect] = []
 
         for row in rows:
@@ -528,10 +555,10 @@ class OnnxDefectDetector:
             if cls_int < 0 or cls_int >= len(DEFECT_CLASS_ORDER):
                 continue
 
-            px1 = lx1 * scale_x
-            py1 = ly1 * scale_y
-            px2 = lx2 * scale_x
-            py2 = ly2 * scale_y
+            px1 = (lx1 - offset_x) * scale_x
+            py1 = (ly1 - offset_y) * scale_y
+            px2 = (lx2 - offset_x) * scale_x
+            py2 = (ly2 - offset_y) * scale_y
             if px2 <= px1 or py2 <= py1:
                 continue
 
@@ -560,10 +587,12 @@ class OnnxDefectDetector:
         _ = scan_1500x2100
         raw_detections: list[DetectedDefect] = []
         for crop in crops.all_crops:
-            blob = self._preprocess_crop(crop.image)
+            blob, meta = self._preprocess_crop_letterbox(crop.image)
             outputs = self.session.run(None, {self.input_name: blob})
             if outputs:
-                raw_detections.extend(self._parse_detections(outputs[0], crop, side))
+                raw_detections.extend(
+                    self._parse_detections(outputs[0], crop, side, letterbox=meta)
+                )
         return _nms_defects(raw_detections, iou_threshold=self.nms_iou_threshold)
 
 
