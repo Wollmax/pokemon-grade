@@ -1,0 +1,44 @@
+# Конфигурация обучения YOLOv11m для детекции дефектов на кропах (RTX 4070 Laptop GPU 8 GB VRAM)
+model: yolo11m.pt
+data: data/processed/defects_yolo/data.yaml
+
+# Параметры под 8 GB VRAM и Windows
+imgsz: 640
+batch: 8
+nbs: 64
+amp: true
+device: 0
+workers: 0
+cache: false
+
+# Расписание обучения
+epochs: 20
+patience: 7
+optimizer: auto
+lr0: 0.01
+lrf: 0.01
+warmup_epochs: 3.0
+seed: 42
+deterministic: true
+
+# Щадящие аугментации под мелкие дефекты (без размывания углов/царапин)
+degrees: 5.0
+translate: 0.05
+scale: 0.15
+shear: 0.0
+perspective: 0.0
+hsv_h: 0.01
+hsv_s: 0.25
+hsv_v: 0.2
+fliplr: 0.5
+flipud: 0.0
+mosaic: 0.0
+mixup: 0.0
+close_mosaic: 0
+
+# Выходные артефакты (игнорируются Git)
+project: runs/detect
+name: yolo11m_defects
+exist_ok: true
+plots: true
+save: true
