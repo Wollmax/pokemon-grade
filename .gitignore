@@ -56,3 +56,14 @@ pgdata/
 Thumbs.db
 .vscode/
 .idea/
+
+# Android / Gradle
+*.apk
+*.aab
+*.keystore
+*.jks
+frontend/android/.gradle/
+frontend/android/local.properties
+frontend/android/build/
+frontend/android/app/build/
+.kotlin/
