@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>PokeGrader AI — Сканер и оценка карт Pokémon</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Перейти к основному содержимому</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">PG</div>
+        <div>
+          <h1 class="brand-title">PokeGrader AI</h1>
+          <p class="brand-subtitle">Оценка состояния карт Pokémon (PSA / BGS / CGC) по фото лица и оборота</p>
+        </div>
+      </div>
+
+      <div class="health-bar" aria-live="polite">
+        <div id="health-status-pill" class="status-pill status-pending">
+          <span id="health-icon" aria-hidden="true">●</span>
+          <span id="health-text">Проверка сервера…</span>
+        </div>
+        <div id="health-meta" class="health-meta"></div>
+        <button id="health-refresh-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Обновить статус сервера">
+          Обновить
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="app-shell">
+    <section class="panel capture-section" aria-labelledby="capture-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="capture-heading">1. Съемка или загрузка сторон карты</h2>
+          <p class="section-desc">
+            Сфотографируйте карту через камеру с рамкой 63×88 мм или выберите два файла (лицо и оборот).
+          </p>
+        </div>
+      </div>
+
+      <div class="tips-banner" role="note">
+        <span class="tip-icon" aria-hidden="true">💡</span>
+        <ul class="tips-list">
+          <li><strong>Темный однотонный фон:</strong> положите карту на черный или темно-серый матовый коврик.</li>
+          <li><strong>Без прямой вспышки:</strong> используйте мягкий рассеянный свет под углом, чтобы избежать бликов.</li>
+          <li><strong>В слабах:</strong> включите опцию «Карта в слабе», чтобы отрезать пластик и этикетку при выравнивании.</li>
+        </ul>
+      </div>
+
+      <section id="camera-panel" class="camera-panel" aria-labelledby="camera-heading" hidden>
+        <div class="camera-toolbar">
+          <h3 id="camera-heading">Камера с маской-рамкой (63 × 88 мм)</h3>
+          <div class="camera-target-group" role="group" aria-label="Сторона для съемки">
+            <button id="cam-target-front" type="button" class="btn btn-chip is-active" aria-pressed="true">
+              Лицо (Front)
+            </button>
+            <button id="cam-target-back" type="button" class="btn btn-chip" aria-pressed="false">
+              Оборот (Back)
+            </button>
+          </div>
+        </div>
+
+        <div class="camera-stage">
+          <video id="camera-video" autoplay playsinline muted></video>
+          <div class="camera-overlay" aria-hidden="true">
+            <div class="card-frame-mask">
+              <span class="corner corner-tl"></span>
+              <span class="corner corner-tr"></span>
+              <span class="corner corner-bl"></span>
+              <span class="corner corner-br"></span>
+              <span class="inner-guide"></span>
+              <span class="frame-caption">Совместите края карты с рамкой</span>
+            </div>
+          </div>
+          <div id="live-quality-badge" class="live-quality-badge" aria-live="polite">
+            Ожидание кадра…
+          </div>
+        </div>
+
+        <div class="camera-actions">
+          <button id="capture-shot-btn" type="button" class="btn btn-primary">
+            Снять сторону
+          </button>
+          <button id="camera-stop-btn" type="button" class="btn btn-secondary">
+            Закрыть камеру
+          </button>
+        </div>
+      </section>
+
+      <div id="camera-error" class="alert alert-warning" role="alert" hidden></div>
+
+      <div class="sides-grid">
+        <article class="side-card" data-side="front">
+          <div class="side-card-head">
+            <h3>Лицевая сторона (Front)</h3>
+            <span id="front-status-badge" class="badge badge-muted">Не выбрано</span>
+          </div>
+
+          <div id="front-dropzone" class="preview-dropzone" tabindex="0" role="group" aria-label="Область загрузки лицевой стороны">
+            <div class="preview-frame">
+              <img id="front-preview-img" class="preview-img" alt="Предпросмотр лицевой стороны карты" hidden>
+              <div id="front-placeholder" class="preview-placeholder">
+                <span class="placeholder-ratio" aria-hidden="true">63 × 88</span>
+                <span>Перетащите фото сюда или выберите файл</span>
+              </div>
+              <div class="frame-guide-static" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <div id="front-quality-box" class="quality-box" aria-live="polite">
+            <span class="quality-empty">Пре-чек резкости и бликов выполнится автоматически после выбора фото.</span>
+          </div>
+
+          <div class="side-actions">
+            <button type="button" class="btn btn-secondary" data-open-camera="front">
+              📷 Камера
+            </button>
+            <label for="front-file-input" class="btn btn-secondary file-label">
+              📁 Выбрать файл
+            </label>
+            <input id="front-file-input" class="visually-hidden" type="file" accept="image/*">
+            <button id="front-clear-btn" type="button" class="btn btn-ghost" data-clear-side="front" hidden>
+              Сбросить
+            </button>
+          </div>
+        </article>
+
+        <article class="side-card" data-side="back">
+          <div class="side-card-head">
+            <h3>Оборотная сторона (Back)</h3>
+            <span id="back-status-badge" class="badge badge-muted">Не выбрано</span>
+          </div>
+
+          <div id="back-dropzone" class="preview-dropzone" tabindex="0" role="group" aria-label="Область загрузки оборотной стороны">
+            <div class="preview-frame">
+              <img id="back-preview-img" class="preview-img" alt="Предпросмотр оборотной стороны карты" hidden>
+              <div id="back-placeholder" class="preview-placeholder">
+                <span class="placeholder-ratio" aria-hidden="true">63 × 88</span>
+                <span>Перетащите фото сюда или выберите файл</span>
+              </div>
+              <div class="frame-guide-static" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <div id="back-quality-box" class="quality-box" aria-live="polite">
+            <span class="quality-empty">Пре-чек резкости и бликов выполнится автоматически после выбора фото.</span>
+          </div>
+
+          <div class="side-actions">
+            <button type="button" class="btn btn-secondary" data-open-camera="back">
+              📷 Камера
+            </button>
+            <label for="back-file-input" class="btn btn-secondary file-label">
+              📁 Выбрать файл
+            </label>
+            <input id="back-file-input" class="visually-hidden" type="file" accept="image/*">
+            <button id="back-clear-btn" type="button" class="btn btn-ghost" data-clear-side="back" hidden>
+              Сбросить
+            </button>
+          </div>
+        </article>
+      </div>
+
+      <form id="grade-form" class="grade-form" action="/api/v1/grade" method="POST" novalidate>
+        <div class="form-grid">
+          <fieldset class="scale-fieldset">
+            <legend>Шкала оценки</legend>
+            <div class="segmented-control">
+              <label class="segment-option">
+                <input type="radio" name="scale" value="PSA" checked>
+                <span>PSA</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="scale" value="BGS">
+                <span>BGS</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="scale" value="CGC">
+                <span>CGC</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="form-field">
+            <label for="grading-fee">Стоимость грейдинга (USD)</label>
+            <span id="grading-fee-hint" class="field-hint">Учитывается при расчете ожидаемой прибыли (ROI).</span>
+            <input
+              id="grading-fee"
+              name="grading_fee_usd"
+              type="number"
+              inputmode="decimal"
+              min="0"
+              step="0.5"
+              value="25"
+              aria-describedby="grading-fee-hint"
+              required
+            >
+          </div>
+
+          <div class="form-field checkbox-field">
+            <label class="checkbox-wrap" for="is-slabbed">
+              <input id="is-slabbed" name="is_slabbed" type="checkbox">
+              <span>Карта в слабе (PSA / BGS / CGC)</span>
+            </label>
+            <span class="field-hint">Включите для жесткого кропа без пластика и этикетки.</span>
+          </div>
+        </div>
+
+        <div id="precheck-warning" class="alert alert-warning" role="status" aria-live="polite" hidden></div>
+        <div id="form-error" class="alert alert-error" role="alert" hidden></div>
+
+        <div class="submit-row">
+          <button id="submit-grade-btn" type="submit" class="btn btn-primary btn-lg">
+            Оценить карту
+          </button>
+          <div id="submit-progress" class="submit-progress" hidden>
+            <progress aria-label="Выполняется оценка карты"></progress>
+            <span>Анализируем центровку, дефекты и рыночные цены…</span>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section id="report-section" class="panel report-section" aria-labelledby="report-heading" hidden>
+      <div class="section-head">
+        <div>
+          <h2 id="report-heading" tabindex="-1">2. Отчет по оценке карты</h2>
+          <p id="report-meta" class="section-desc"></p>
+        </div>
+      </div>
+
+      <div class="report-hero-grid">
+        <div id="identified-card-box" class="report-card"></div>
+        <div id="predicted-grade-box" class="report-card grade-hero-card"></div>
+      </div>
+
+      <div class="report-two-col">
+        <div id="grade-probabilities-box" class="report-card"></div>
+        <div id="subgrades-box" class="report-card"></div>
+      </div>
+
+      <div class="report-two-col">
+        <div id="centering-box" class="report-card"></div>
+        <div id="roi-box" class="report-card"></div>
+      </div>
+
+      <div id="server-quality-box" class="report-card"></div>
+      <div id="defects-box" class="report-card"></div>
+
+      <p id="report-disclaimer" class="disclaimer-box"></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>PokeGrader AI MVP • Контракт <code id="footer-schema-version">v1.0.0</code> • Локальный/серверный инференс</p>
+  </footer>
+</body>
+</html>
