@@ -199,8 +199,22 @@ class FallbackCardSegmenter:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _LetterboxMeta:
+    """Параметры letterbox-препроцессинга для обратного восстановления исходного размера."""
+
+    orig_h: int
+    orig_w: int
+    new_h: int
+    new_w: int
+    top: int
+    left: int
+
+
 class OnnxCardSegmenter:
     """`onnxruntime`-обертка для модели сегментации `segmentation.onnx`."""
+
+    _NUM_MASK_COEFFS = 32
 
     def __init__(
         self,
@@ -208,9 +222,11 @@ class OnnxCardSegmenter:
         *,
         providers: list[str] | None = None,
         mask_threshold: float = 0.5,
+        conf_threshold: float = 0.25,
     ) -> None:
         self.model_path = Path(model_path)
         self.mask_threshold = mask_threshold
+        self.conf_threshold = conf_threshold
         self.session = ort.InferenceSession(
             str(self.model_path),
             providers=providers or _default_ort_providers(),
@@ -222,25 +238,175 @@ class OnnxCardSegmenter:
         self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
         self._fallback = FallbackCardSegmenter()
 
-    def _preprocess(self, image: NDArray[np.uint8]) -> NDArray[np.float32]:
+    def _preprocess_letterbox(
+        self,
+        image: NDArray[np.uint8],
+    ) -> tuple[NDArray[np.float32], _LetterboxMeta]:
+        orig_h, orig_w = image.shape[:2]
         rgb = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-        tensor = resized.astype(np.float32) / 255.0
+        scale = min(self.input_w / float(orig_w), self.input_h / float(orig_h))
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+        pad_w = (self.input_w - new_w) / 2.0
+        pad_h = (self.input_h - new_h) / 2.0
+        top = int(round(pad_h - 0.1))
+        bottom = self.input_h - new_h - top
+        left = int(round(pad_w - 0.1))
+        right = self.input_w - new_w - left
+
+        padded = cv2.copyMakeBorder(
+            resized,
+            top,
+            max(0, bottom),
+            left,
+            max(0, right),
+            cv2.BORDER_CONSTANT,
+            value=(114, 114, 114),
+        )
+        if padded.shape[0] != self.input_h or padded.shape[1] != self.input_w:
+            padded = cv2.resize(
+                padded, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR
+            )
+
+        tensor = padded.astype(np.float32) / 255.0
         chw = np.transpose(tensor, (2, 0, 1))
-        return np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+        blob = np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+        meta = _LetterboxMeta(
+            orig_h=orig_h,
+            orig_w=orig_w,
+            new_h=new_h,
+            new_w=new_w,
+            top=max(0, top),
+            left=max(0, left),
+        )
+        return blob, meta
+
+    def _preprocess(self, image: NDArray[np.uint8]) -> NDArray[np.float32]:
+        blob, _ = self._preprocess_letterbox(image)
+        return blob
+
+    def _unletterbox_prob(
+        self,
+        prob_map: NDArray[np.float32],
+        orig_h: int,
+        orig_w: int,
+        letterbox: _LetterboxMeta | None,
+    ) -> NDArray[np.float32]:
+        if letterbox is None:
+            resized = cv2.resize(prob_map, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            return np.asarray(resized, dtype=np.float32)
+
+        in_space = cv2.resize(
+            prob_map,
+            (self.input_w, self.input_h),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        y1 = letterbox.top
+        y2 = min(self.input_h, letterbox.top + letterbox.new_h)
+        x1 = letterbox.left
+        x2 = min(self.input_w, letterbox.left + letterbox.new_w)
+        cropped = in_space[y1:y2, x1:x2]
+        if cropped.size == 0:
+            cropped = in_space
+        restored = cv2.resize(cropped, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+        return np.asarray(restored, dtype=np.float32)
+
+    def _decode_yolo_seg(
+        self,
+        output0: NDArray[Any],
+        output1: NDArray[Any],
+        orig_h: int,
+        orig_w: int,
+        letterbox: _LetterboxMeta | None,
+    ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]] | None:
+        """Декодирует нативный 2-выходной ONNX-формат Ultralytics YOLOv11-seg."""
+        if output0.ndim != 3 or output1.ndim != 4:
+            return None
+        if output1.shape[1] != self._NUM_MASK_COEFFS:
+            return None
+
+        preds_raw = output0[0]
+        if preds_raw.ndim != 2 or preds_raw.shape[0] <= 4 + self._NUM_MASK_COEFFS:
+            return None
+        nc = preds_raw.shape[0] - 4 - self._NUM_MASK_COEFFS
+        if nc < 1:
+            return None
+
+        preds = preds_raw.T  # [N, 4 + nc + 32]
+        class_scores = preds[:, 4 : 4 + nc]
+        best_scores = np.max(class_scores, axis=1)
+        best_idx = int(np.argmax(best_scores))
+        if float(best_scores[best_idx]) < self.conf_threshold:
+            return None
+
+        cx, cy, bw, bh = (float(v) for v in preds[best_idx, :4])
+        mask_coeffs = np.asarray(
+            preds[best_idx, 4 + nc : 4 + nc + self._NUM_MASK_COEFFS],
+            dtype=np.float32,
+        )
+        protos = np.asarray(output1[0], dtype=np.float32)  # [32, mh, mw]
+        _, mh, mw = protos.shape
+
+        raw_mask = np.tensordot(mask_coeffs, protos, axes=(0, 0))
+        prob_mask = 1.0 / (1.0 + np.exp(-np.clip(raw_mask, -50.0, 50.0)))
+
+        # Обрезаем маску по предсказанному bbox в масштабе прототипов.
+        x1 = (cx - bw / 2.0) * (mw / float(self.input_w))
+        y1 = (cy - bh / 2.0) * (mh / float(self.input_h))
+        x2 = (cx + bw / 2.0) * (mw / float(self.input_w))
+        y2 = (cy + bh / 2.0) * (mh / float(self.input_h))
+        bx1 = max(0, int(np.floor(x1)))
+        by1 = max(0, int(np.floor(y1)))
+        bx2 = min(mw, int(np.ceil(x2)))
+        by2 = min(mh, int(np.ceil(y2)))
+        if bx2 <= bx1 or by2 <= by1:
+            return None
+
+        cropped_prob = np.zeros_like(prob_mask, dtype=np.float32)
+        cropped_prob[by1:by2, bx1:bx2] = prob_mask[by1:by2, bx1:bx2]
+
+        restored_prob = self._unletterbox_prob(cropped_prob, orig_h, orig_w, letterbox)
+        card_mask = (restored_prob >= self.mask_threshold).astype(np.uint8) * 255
+        if not np.any(card_mask):
+            return None
+        return card_mask, _create_inner_mask_from_card_mask(card_mask)
 
     def _decode_masks(
         self,
         outputs: list[Any],
         orig_h: int,
         orig_w: int,
+        *,
+        letterbox: _LetterboxMeta | None = None,
     ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]] | None:
         if not outputs:
             return None
+
         primary = np.asarray(outputs[0])
+        # Нативный 2-выходной формат Ultralytics YOLOv11-seg:
+        # output0: [1, 4+nc+32, N], output1: [1, 32, mh, mw]
+        if len(outputs) >= 2 and primary.ndim == 3:
+            protos = np.asarray(outputs[1])
+            decoded_yolo = self._decode_yolo_seg(primary, protos, orig_h, orig_w, letterbox)
+            if decoded_yolo is not None:
+                return decoded_yolo
+
+        # Обратная совместимость: 4D вероятностная карта [1, 1|2, H, W]
         if primary.ndim == 4 and primary.shape[1] >= 2:
-            card_prob = cv2.resize(primary[0, 0], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-            inner_prob = cv2.resize(primary[0, 1], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            card_prob = self._unletterbox_prob(
+                np.asarray(primary[0, 0], dtype=np.float32),
+                orig_h,
+                orig_w,
+                letterbox,
+            )
+            inner_prob = self._unletterbox_prob(
+                np.asarray(primary[0, 1], dtype=np.float32),
+                orig_h,
+                orig_w,
+                letterbox,
+            )
             card_mask = (card_prob >= self.mask_threshold).astype(np.uint8) * 255
             inner_mask = (inner_prob >= self.mask_threshold).astype(np.uint8) * 255
             if np.any(card_mask):
@@ -248,7 +414,12 @@ class OnnxCardSegmenter:
                     inner_mask = _create_inner_mask_from_card_mask(card_mask)
                 return card_mask, inner_mask
         if primary.ndim == 4 and primary.shape[1] == 1:
-            card_prob = cv2.resize(primary[0, 0], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            card_prob = self._unletterbox_prob(
+                np.asarray(primary[0, 0], dtype=np.float32),
+                orig_h,
+                orig_w,
+                letterbox,
+            )
             card_mask = (card_prob >= self.mask_threshold).astype(np.uint8) * 255
             if np.any(card_mask):
                 return card_mask, _create_inner_mask_from_card_mask(card_mask)
@@ -256,9 +427,9 @@ class OnnxCardSegmenter:
 
     def segment(self, image: NDArray[np.uint8]) -> SegmentationOutput:
         h, w = image.shape[:2]
-        blob = self._preprocess(image)
+        blob, meta = self._preprocess_letterbox(image)
         outputs = self.session.run(None, {self.input_name: blob})
-        decoded = self._decode_masks(outputs, h, w)
+        decoded = self._decode_masks(outputs, h, w, letterbox=meta)
         if decoded is None:
             logger.warning(
                 "ONNX segmentation вернула пустую/неподдерживаемую маску; используется фоллбек."
