@@ -8,13 +8,17 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 import psycopg
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from numpy.typing import NDArray
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
@@ -27,6 +31,14 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
 MIN_IMAGE_DIMENSION_PX = 32
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_WEB_DIR = (REPO_ROOT / "frontend" / "web").resolve()
+
+
+def _parse_cors_origins(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 class HealthResponse(BaseModel):
@@ -146,6 +158,8 @@ def create_app(
     connection_factory: Callable[[], psycopg.Connection[Any]] = get_db_connection,
     db_health_checker: Callable[[], Any] | None = None,
     save_requests: bool | None = None,
+    web_dir: Path | None = None,
+    cors_allow_origins: Sequence[str] | None = None,
 ) -> FastAPI:
     """Фабрика FastAPI-приложения с поддержкой DI для тестов и локального запуска."""
     application = FastAPI(
@@ -153,6 +167,20 @@ def create_app(
         version=SCHEMA_VERSION,
         description="Сквозной пайплайн оценки грейда карт Pokémon (PSA/BGS/CGC).",
     )
+
+    origins = (
+        [origin.strip() for origin in cors_allow_origins if origin.strip()]
+        if cors_allow_origins is not None
+        else _parse_cors_origins(os.getenv("CORS_ALLOW_ORIGINS"))
+    )
+    if origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials="*" not in origins,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     state: dict[str, GradingPipeline | None] = {"pipeline": pipeline}
     should_save = (
@@ -222,6 +250,24 @@ def create_app(
             )
 
         return result
+
+    resolved_web_dir = (web_dir if web_dir is not None else DEFAULT_WEB_DIR).resolve()
+    if resolved_web_dir.is_dir():
+        application.mount(
+            "/static",
+            StaticFiles(directory=str(resolved_web_dir)),
+            name="static",
+        )
+
+        @application.get("/", include_in_schema=False)
+        async def web_index() -> FileResponse:
+            index_file = resolved_web_dir / "index.html"
+            if not index_file.is_file():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Файл веб-интерфейса index.html не найден.",
+                )
+            return FileResponse(index_file)
 
     return application
 
