@@ -1,0 +1,604 @@
+"""Модуль ML-инференса: пре-чек качества, ONNX-обертки и детерминированные фоллбеки."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from numpy.typing import NDArray
+
+from ml.geometry.centering import aggregate_centering_subgrade
+from ml.geometry.crops import CardCropsBundle, CropRegion, crop_pixel_bbox_to_normalized
+from shared.contracts import (
+    CardSide,
+    CenteringMetrics,
+    DefectType,
+    DetectedDefect,
+    GradingScale,
+    ImageQualityCheck,
+    NormalizedBBox,
+    SubGrades,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MIN_BLUR_SCORE = 40.0
+DEFAULT_MAX_GLARE_RATIO = 0.15
+DEFAULT_GLARE_THRESHOLD = 248
+
+DEFECT_CLASS_ORDER: tuple[DefectType, ...] = (
+    DefectType.WHITENING,
+    DefectType.CORNER_WEAR,
+    DefectType.EDGE_WEAR,
+    DefectType.SCRATCH,
+    DefectType.PRINT_LINE,
+    DefectType.DENT,
+    DefectType.CREASE,
+    DefectType.STAIN,
+)
+
+_GRADE_LABELS: tuple[str, ...] = ("10", "9", "8", "7", "6", "5", "4", "3", "2", "1")
+
+
+def check_image_quality(
+    image: NDArray[Any],
+    side: CardSide,
+    *,
+    min_blur_score: float = DEFAULT_MIN_BLUR_SCORE,
+    max_glare_ratio: float = DEFAULT_MAX_GLARE_RATIO,
+    glare_threshold: int = DEFAULT_GLARE_THRESHOLD,
+) -> ImageQualityCheck:
+    """Проверяет резкость (дисперсия Лапласиана) и долю пересветов входного фото."""
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        gray = arr
+    elif arr.ndim == 3 and arr.shape[2] >= 3:
+        gray = cv2.cvtColor(arr[:, :, :3].astype(np.uint8, copy=False), cv2.COLOR_BGR2GRAY)
+    else:
+        raise ValueError(f"Ожидалось 2D или 3D изображение, получено shape={arr.shape}")
+
+    blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    glare_ratio = float(np.clip(np.mean(gray >= glare_threshold), 0.0, 1.0))
+
+    reasons: list[str] = []
+    if blur_score < min_blur_score:
+        reasons.append(f"низкая резкость (blur={blur_score:.1f} < {min_blur_score:.1f})")
+    if glare_ratio > max_glare_ratio:
+        reasons.append(f"сильный блик (glare={glare_ratio:.3f} > {max_glare_ratio:.3f})")
+
+    return ImageQualityCheck(
+        side=side,
+        is_acceptable=not reasons,
+        blur_score=round(blur_score, 3),
+        glare_ratio=round(glare_ratio, 6),
+        rejection_reason="; ".join(reasons) if reasons else None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentationOutput:
+    """Маски контура всей карты и внутренней рамки в координатах исходного фото."""
+
+    card_mask: NDArray[np.uint8]
+    inner_mask: NDArray[np.uint8]
+    backend_name: str
+
+
+class CardSegmenter(Protocol):
+    """Протокол этапа 1: сегментация внешнего контура карты и внутренней рамки."""
+
+    def segment(self, image: NDArray[np.uint8]) -> SegmentationOutput: ...
+
+
+class DefectDetector(Protocol):
+    """Протокол этапа 4: детекция дефектов на кропах канонического скана."""
+
+    def detect(
+        self,
+        scan_1500x2100: NDArray[np.uint8],
+        side: CardSide,
+        crops: CardCropsBundle,
+    ) -> list[DetectedDefect]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GradeAggregationOutput:
+    """Результат агрегации субгрейдов и итогового распределения вероятностей."""
+
+    subgrades: SubGrades
+    predicted_grade: float
+    grade_probabilities: dict[str, float]
+
+
+class GradeAggregator(Protocol):
+    """Протокол этапа 5: агрегация субгрейдов и вероятностей итогового грейда."""
+
+    def aggregate(
+        self,
+        centering_front: CenteringMetrics,
+        centering_back: CenteringMetrics,
+        defects: list[DetectedDefect],
+        scale: GradingScale,
+    ) -> GradeAggregationOutput: ...
+
+
+def _default_ort_providers() -> list[str]:
+    available = ort.get_available_providers()
+    providers: list[str] = []
+    if "CUDAExecutionProvider" in available:
+        providers.append("CUDAExecutionProvider")
+    if "CPUExecutionProvider" in available:
+        providers.append("CPUExecutionProvider")
+    return providers or list(available)
+
+
+def _create_inner_mask_from_card_mask(
+    card_mask: NDArray[np.uint8],
+    inset_x_ratio: float = 0.06,
+    inset_y_ratio: float = 0.055,
+) -> NDArray[np.uint8]:
+    ys, xs = np.where(card_mask > 0)
+    if xs.size == 0 or ys.size == 0:
+        h, w = card_mask.shape[:2]
+        x1, x2 = int(w * inset_x_ratio), int(w * (1.0 - inset_x_ratio))
+        y1, y2 = int(h * inset_y_ratio), int(h * (1.0 - inset_y_ratio))
+    else:
+        min_x, max_x = int(xs.min()), int(xs.max())
+        min_y, max_y = int(ys.min()), int(ys.max())
+        box_w = max(1, max_x - min_x + 1)
+        box_h = max(1, max_y - min_y + 1)
+        dx = max(1, int(round(box_w * inset_x_ratio)))
+        dy = max(1, int(round(box_h * inset_y_ratio)))
+        x1, x2 = min_x + dx, max(min_x + dx + 1, max_x - dx + 1)
+        y1, y2 = min_y + dy, max(min_y + dy + 1, max_y - dy + 1)
+
+    inner = np.zeros_like(card_mask, dtype=np.uint8)
+    inner[y1:y2, x1:x2] = 255
+    return inner
+
+
+class FallbackCardSegmenter:
+    """Детерминированный OpenCV-фоллбек сегментации карты до загрузки `segmentation.onnx`."""
+
+    def segment(self, image: NDArray[np.uint8]) -> SegmentationOutput:
+        h, w = image.shape[:2]
+        gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, 40, 140)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        card_mask = np.zeros((h, w), dtype=np.uint8)
+        best_area = 0.0
+        best_contour: NDArray[Any] | None = None
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area > best_area:
+                best_area = area
+                best_contour = cnt
+
+        if best_contour is not None and best_area >= 0.20 * float(h * w):
+            cv2.drawContours(card_mask, [best_contour], -1, 255, thickness=cv2.FILLED)
+        else:
+            margin_x = max(1, int(round(w * 0.02)))
+            margin_y = max(1, int(round(h * 0.02)))
+            card_mask[
+                margin_y : max(margin_y + 1, h - margin_y),
+                margin_x : max(margin_x + 1, w - margin_x),
+            ] = 255
+
+        inner_mask = _create_inner_mask_from_card_mask(card_mask)
+        return SegmentationOutput(
+            card_mask=card_mask,
+            inner_mask=inner_mask,
+            backend_name="fallback-opencv",
+        )
+
+
+class OnnxCardSegmenter:
+    """`onnxruntime`-обертка для модели сегментации `segmentation.onnx`."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        providers: list[str] | None = None,
+        mask_threshold: float = 0.5,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.mask_threshold = mask_threshold
+        self.session = ort.InferenceSession(
+            str(self.model_path),
+            providers=providers or _default_ort_providers(),
+        )
+        input_meta = self.session.get_inputs()[0]
+        self.input_name = input_meta.name
+        shape = input_meta.shape
+        self.input_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
+        self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
+        self._fallback = FallbackCardSegmenter()
+
+    def _preprocess(self, image: NDArray[np.uint8]) -> NDArray[np.float32]:
+        rgb = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
+        tensor = resized.astype(np.float32) / 255.0
+        chw = np.transpose(tensor, (2, 0, 1))
+        return np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+
+    def _decode_masks(
+        self,
+        outputs: list[Any],
+        orig_h: int,
+        orig_w: int,
+    ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]] | None:
+        if not outputs:
+            return None
+        primary = np.asarray(outputs[0])
+        if primary.ndim == 4 and primary.shape[1] >= 2:
+            card_prob = cv2.resize(primary[0, 0], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            inner_prob = cv2.resize(primary[0, 1], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            card_mask = (card_prob >= self.mask_threshold).astype(np.uint8) * 255
+            inner_mask = (inner_prob >= self.mask_threshold).astype(np.uint8) * 255
+            if np.any(card_mask):
+                if not np.any(inner_mask):
+                    inner_mask = _create_inner_mask_from_card_mask(card_mask)
+                return card_mask, inner_mask
+        if primary.ndim == 4 and primary.shape[1] == 1:
+            card_prob = cv2.resize(primary[0, 0], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            card_mask = (card_prob >= self.mask_threshold).astype(np.uint8) * 255
+            if np.any(card_mask):
+                return card_mask, _create_inner_mask_from_card_mask(card_mask)
+        return None
+
+    def segment(self, image: NDArray[np.uint8]) -> SegmentationOutput:
+        h, w = image.shape[:2]
+        blob = self._preprocess(image)
+        outputs = self.session.run(None, {self.input_name: blob})
+        decoded = self._decode_masks(outputs, h, w)
+        if decoded is None:
+            logger.warning(
+                "ONNX segmentation вернула пустую/неподдерживаемую маску; используется фоллбек."
+            )
+            return self._fallback.segment(image)
+        card_mask, inner_mask = decoded
+        return SegmentationOutput(
+            card_mask=card_mask,
+            inner_mask=inner_mask,
+            backend_name=f"onnx:{self.model_path.name}",
+        )
+
+
+class FallbackDefectDetector:
+    """Детерминированный фоллбек детектора дефектов до обучения `defects.onnx`."""
+
+    def detect(
+        self,
+        scan_1500x2100: NDArray[np.uint8],
+        side: CardSide,
+        crops: CardCropsBundle,
+    ) -> list[DetectedDefect]:
+        _ = (scan_1500x2100, side, crops)
+        return []
+
+
+class OnnxDefectDetector:
+    """`onnxruntime`-обертка для `defects.onnx` с обратным маппингом в `NormalizedBBox`."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        providers: list[str] | None = None,
+        conf_threshold: float = 0.25,
+        nms_iou_threshold: float = 0.45,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.conf_threshold = conf_threshold
+        self.nms_iou_threshold = nms_iou_threshold
+        self.session = ort.InferenceSession(
+            str(self.model_path),
+            providers=providers or _default_ort_providers(),
+        )
+        input_meta = self.session.get_inputs()[0]
+        self.input_name = input_meta.name
+        shape = input_meta.shape
+        self.input_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
+        self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
+
+    def _preprocess_crop(self, crop_img: NDArray[np.uint8]) -> NDArray[np.float32]:
+        rgb = cv2.cvtColor(crop_img[:, :, :3], cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
+        tensor = resized.astype(np.float32) / 255.0
+        chw = np.transpose(tensor, (2, 0, 1))
+        return np.expand_dims(np.ascontiguousarray(chw, dtype=np.float32), axis=0)
+
+    def _parse_detections(
+        self,
+        raw_output: NDArray[Any],
+        crop: CropRegion,
+        side: CardSide,
+    ) -> list[DetectedDefect]:
+        arr = np.asarray(raw_output)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            return []
+
+        # Поддержка форматов: (N, 6) [x1, y1, x2, y2, conf, cls] или YOLO (4+nc, N)
+        if arr.shape[1] == 6:
+            rows = arr
+        elif arr.shape[0] == 4 + len(DEFECT_CLASS_ORDER):
+            preds = arr.T
+            boxes_cxcywh = preds[:, :4]
+            class_scores = preds[:, 4:]
+            cls_ids = np.argmax(class_scores, axis=1)
+            confs = class_scores[np.arange(len(preds)), cls_ids]
+            x1 = boxes_cxcywh[:, 0] - boxes_cxcywh[:, 2] / 2.0
+            y1 = boxes_cxcywh[:, 1] - boxes_cxcywh[:, 3] / 2.0
+            x2 = boxes_cxcywh[:, 0] + boxes_cxcywh[:, 2] / 2.0
+            y2 = boxes_cxcywh[:, 1] + boxes_cxcywh[:, 3] / 2.0
+            rows = np.column_stack([x1, y1, x2, y2, confs, cls_ids])
+        else:
+            return []
+
+        scale_x = crop.width / float(self.input_w)
+        scale_y = crop.height / float(self.input_h)
+        found: list[DetectedDefect] = []
+
+        for row in rows:
+            lx1, ly1, lx2, ly2, conf, cls_idx = (float(v) for v in row[:6])
+            if conf < self.conf_threshold:
+                continue
+            cls_int = int(cls_idx)
+            if cls_int < 0 or cls_int >= len(DEFECT_CLASS_ORDER):
+                continue
+
+            px1 = lx1 * scale_x
+            py1 = ly1 * scale_y
+            px2 = lx2 * scale_x
+            py2 = ly2 * scale_y
+            if px2 <= px1 or py2 <= py1:
+                continue
+
+            try:
+                norm_bbox = crop_pixel_bbox_to_normalized(crop, (px1, py1, px2, py2), clip=True)
+            except Exception:
+                continue
+
+            found.append(
+                DetectedDefect(
+                    side=side,
+                    defect_type=DEFECT_CLASS_ORDER[cls_int],
+                    confidence=round(min(1.0, max(0.0, conf)), 4),
+                    severity=round(min(1.0, max(0.05, conf)), 4),
+                    bbox=norm_bbox,
+                )
+            )
+        return found
+
+    def detect(
+        self,
+        scan_1500x2100: NDArray[np.uint8],
+        side: CardSide,
+        crops: CardCropsBundle,
+    ) -> list[DetectedDefect]:
+        _ = scan_1500x2100
+        raw_detections: list[DetectedDefect] = []
+        for crop in crops.all_crops:
+            blob = self._preprocess_crop(crop.image)
+            outputs = self.session.run(None, {self.input_name: blob})
+            if outputs:
+                raw_detections.extend(self._parse_detections(outputs[0], crop, side))
+        return _nms_defects(raw_detections, iou_threshold=self.nms_iou_threshold)
+
+
+def _bbox_iou(a: NormalizedBBox, b: NormalizedBBox) -> float:
+    ix1 = max(a.x1, b.x1)
+    iy1 = max(a.y1, b.y1)
+    ix2 = min(a.x2, b.x2)
+    iy2 = min(a.y2, b.y2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = (a.x2 - a.x1) * (a.y2 - a.y1)
+    area_b = (b.x2 - b.x1) * (b.y2 - b.y1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _nms_defects(
+    detections: list[DetectedDefect],
+    *,
+    iou_threshold: float = 0.45,
+) -> list[DetectedDefect]:
+    kept: list[DetectedDefect] = []
+    ordered = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    for cand in ordered:
+        if any(
+            existing.side == cand.side
+            and existing.defect_type == cand.defect_type
+            and _bbox_iou(existing.bbox, cand.bbox) > iou_threshold
+            for existing in kept
+        ):
+            continue
+        kept.append(cand)
+    return kept
+
+
+def extract_aggregator_features(
+    centering_front: CenteringMetrics,
+    centering_back: CenteringMetrics,
+    defects: list[DetectedDefect],
+) -> NDArray[np.float32]:
+    """Строит числовой вектор признаков для LightGBM/ONNX агрегатора грейда."""
+    base_feats = [
+        centering_front.score_10,
+        centering_back.score_10,
+        max(centering_front.left_pct, centering_front.right_pct),
+        max(centering_front.top_pct, centering_front.bottom_pct),
+        max(centering_back.left_pct, centering_back.right_pct),
+        max(centering_back.top_pct, centering_back.bottom_pct),
+    ]
+    defect_feats: list[float] = []
+    for side in (CardSide.FRONT, CardSide.BACK):
+        for dtype in DEFECT_CLASS_ORDER:
+            matched = [d for d in defects if d.side == side and d.defect_type == dtype]
+            defect_feats.append(float(len(matched)))
+            defect_feats.append(float(sum(d.severity for d in matched)))
+            defect_feats.append(float(max((d.severity for d in matched), default=0.0)))
+    return np.asarray(base_feats + defect_feats, dtype=np.float32)
+
+
+def _normalize_grade_probabilities(raw_probs: dict[str, float]) -> dict[str, float]:
+    cleaned = {k: max(0.0, float(v)) for k, v in raw_probs.items() if float(v) > 0.0}
+    total = sum(cleaned.values())
+    if total <= 0.0:
+        return {"9": 1.0}
+    normalized = {k: round(v / total, 6) for k, v in cleaned.items()}
+    diff = round(1.0 - sum(normalized.values()), 6)
+    if diff != 0.0 and normalized:
+        top_key = max(normalized, key=lambda k: normalized[k])
+        normalized[top_key] = round(max(0.0, normalized[top_key] + diff), 6)
+    return normalized
+
+
+def _compute_subgrades_from_defects(
+    centering_front: CenteringMetrics,
+    centering_back: CenteringMetrics,
+    defects: list[DetectedDefect],
+) -> SubGrades:
+    centering_score = aggregate_centering_subgrade(centering_front, centering_back)
+
+    def _score_for(types: set[DefectType], weight: float = 2.0) -> float:
+        penalty = sum(d.severity * weight for d in defects if d.defect_type in types)
+        return round(max(1.0, min(10.0, 10.0 - penalty)), 2)
+
+    corners = _score_for({DefectType.CORNER_WEAR, DefectType.WHITENING}, weight=1.6)
+    edges = _score_for({DefectType.EDGE_WEAR, DefectType.WHITENING}, weight=1.5)
+    surface = _score_for(
+        {
+            DefectType.SCRATCH,
+            DefectType.PRINT_LINE,
+            DefectType.DENT,
+            DefectType.CREASE,
+            DefectType.STAIN,
+        },
+        weight=2.2,
+    )
+    return SubGrades(centering=centering_score, corners=corners, edges=edges, surface=surface)
+
+
+class FallbackGradeAggregator:
+    """Детерминированный табличный фоллбек агрегации грейда до обучения LightGBM."""
+
+    def aggregate(
+        self,
+        centering_front: CenteringMetrics,
+        centering_back: CenteringMetrics,
+        defects: list[DetectedDefect],
+        scale: GradingScale,
+    ) -> GradeAggregationOutput:
+        _ = scale
+        subgrades = _compute_subgrades_from_defects(centering_front, centering_back, defects)
+        min_sub = min(subgrades.centering, subgrades.corners, subgrades.edges, subgrades.surface)
+        avg_sub = (
+            subgrades.centering + subgrades.corners + subgrades.edges + subgrades.surface
+        ) / 4.0
+        raw_grade = max(1.0, min(10.0, 0.65 * min_sub + 0.35 * avg_sub))
+        predicted_grade = round(raw_grade * 2.0) / 2.0
+
+        # Мягкое распределение вокруг predicted_grade на целых баллах [1..10]
+        raw_weights: dict[str, float] = {}
+        for label in _GRADE_LABELS:
+            g = float(label)
+            dist = abs(g - raw_grade)
+            if dist <= 2.5:
+                raw_weights[label] = float(np.exp(-1.35 * (dist**2)))
+        probs = _normalize_grade_probabilities(raw_weights)
+        return GradeAggregationOutput(
+            subgrades=subgrades,
+            predicted_grade=predicted_grade,
+            grade_probabilities=probs,
+        )
+
+
+class LightGBMGradeAggregator:
+    """Обертка для обученного агрегатора грейда (`.onnx` или `.txt` LightGBM)."""
+
+    def __init__(self, model_path: str | Path) -> None:
+        self.model_path = Path(model_path)
+        self._ort_session: ort.InferenceSession | None = None
+        self._lgbm_booster: Any = None
+        self._fallback = FallbackGradeAggregator()
+
+        if self.model_path.suffix.lower() == ".onnx":
+            self._ort_session = ort.InferenceSession(
+                str(self.model_path),
+                providers=_default_ort_providers(),
+            )
+        else:
+            import lightgbm as lgb
+
+            self._lgbm_booster = lgb.Booster(model_file=str(self.model_path))
+
+    def aggregate(
+        self,
+        centering_front: CenteringMetrics,
+        centering_back: CenteringMetrics,
+        defects: list[DetectedDefect],
+        scale: GradingScale,
+    ) -> GradeAggregationOutput:
+        feats = extract_aggregator_features(centering_front, centering_back, defects).reshape(1, -1)
+        subgrades = _compute_subgrades_from_defects(centering_front, centering_back, defects)
+
+        probs_vec: NDArray[np.float64] | None = None
+        if self._ort_session is not None:
+            input_name = self._ort_session.get_inputs()[0].name
+            outputs = self._ort_session.run(None, {input_name: feats})
+            if outputs:
+                candidate = np.asarray(outputs[0], dtype=np.float64).reshape(-1)
+                if candidate.size >= 2:
+                    probs_vec = candidate
+        elif self._lgbm_booster is not None:
+            pred = np.asarray(self._lgbm_booster.predict(feats), dtype=np.float64).reshape(-1)
+            if pred.size >= 2:
+                probs_vec = pred
+
+        if probs_vec is None:
+            return self._fallback.aggregate(centering_front, centering_back, defects, scale)
+
+        labels = _GRADE_LABELS[: len(probs_vec)]
+        raw_probs = {label: float(val) for label, val in zip(labels, probs_vec, strict=False)}
+        probs = _normalize_grade_probabilities(raw_probs)
+        expected = sum(float(k) * v for k, v in probs.items())
+        predicted_grade = round(max(1.0, min(10.0, expected)) * 2.0) / 2.0
+        return GradeAggregationOutput(
+            subgrades=subgrades,
+            predicted_grade=predicted_grade,
+            grade_probabilities=probs,
+        )
+
+
+def build_segmenter(model_path: Path | None) -> CardSegmenter:
+    """Создает ONNX-сегментатор при наличии весов, иначе детерминированный фоллбек."""
+    if model_path is not None and model_path.is_file():
+        return OnnxCardSegmenter(model_path)
+    return FallbackCardSegmenter()
+
+
+def build_defect_detector(model_path: Path | None) -> DefectDetector:
+    """Создает ONNX-детектор дефектов при наличии весов, иначе фоллбек."""
+    if model_path is not None and model_path.is_file():
+        return OnnxDefectDetector(model_path)
+    return FallbackDefectDetector()
+
+
+def build_grade_aggregator(model_path: Path | None) -> GradeAggregator:
+    """Создает LightGBM/ONNX-агрегатор грейда при наличии весов, иначе фоллбек."""
+    if model_path is not None and model_path.is_file():
+        return LightGBMGradeAggregator(model_path)
+    return FallbackGradeAggregator()
