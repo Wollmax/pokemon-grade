@@ -329,16 +329,29 @@ def upsert_cards_batch(
     return total
 
 
-def search_similar_cards(
+class CatalogMatch(BaseModel):
+    """Расширенный результат поиска карты в `cards_catalog` с метаданными и ценами."""
+
+    card: IdentifiedCard
+    set_code: str
+    rarity: str | None = None
+    is_holo: bool = False
+    reference_url: str
+    price_raw_usd: float | None = None
+    price_psa9_usd: float | None = None
+    price_psa10_usd: float | None = None
+
+
+def _execute_similarity_query(
     conn: psycopg.Connection[Any],
     query_embedding: Sequence[float] | np.ndarray,
+    select_columns: str,
     top_k: int = 5,
     language: str | None = None,
     set_code: str | None = None,
     register: bool = True,
     ef_search: int | None = None,
-) -> list[IdentifiedCard]:
-    """Ищет ближайшие карты в `cards_catalog` по косинусному расстоянию (`<=>`)."""
+) -> list[tuple[Any, ...]]:
     if top_k <= 0:
         raise ValueError("top_k должен быть положительным целым числом.")
     if ef_search is not None and ef_search <= 0:
@@ -363,11 +376,7 @@ def search_similar_cards(
             SELECT %s::vector AS target
         )
         SELECT
-            cards_catalog.external_id,
-            cards_catalog.name,
-            cards_catalog.set_name,
-            cards_catalog.card_number,
-            (cards_catalog.embedding <=> query_vec.target) AS cosine_distance
+            {select_columns}
         FROM cards_catalog, query_vec
         WHERE {where_sql}
         ORDER BY cards_catalog.embedding <=> query_vec.target ASC
@@ -379,7 +388,36 @@ def search_similar_cards(
         if ef_search is not None:
             cur.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
         cur.execute(sql, params)
-        rows = cur.fetchall()
+        return list(cur.fetchall())
+
+
+def search_similar_cards(
+    conn: psycopg.Connection[Any],
+    query_embedding: Sequence[float] | np.ndarray,
+    top_k: int = 5,
+    language: str | None = None,
+    set_code: str | None = None,
+    register: bool = True,
+    ef_search: int | None = None,
+) -> list[IdentifiedCard]:
+    """Ищет ближайшие карты в `cards_catalog` по косинусному расстоянию (`<=>`)."""
+    select_cols = """
+        cards_catalog.external_id,
+        cards_catalog.name,
+        cards_catalog.set_name,
+        cards_catalog.card_number,
+        (cards_catalog.embedding <=> query_vec.target) AS cosine_distance
+    """
+    rows = _execute_similarity_query(
+        conn=conn,
+        query_embedding=query_embedding,
+        select_columns=select_cols,
+        top_k=top_k,
+        language=language,
+        set_code=set_code,
+        register=register,
+        ef_search=ef_search,
+    )
 
     results: list[IdentifiedCard] = []
     for row in rows:
@@ -394,3 +432,91 @@ def search_similar_cards(
             )
         )
     return results
+
+
+def search_similar_cards_detailed(
+    conn: psycopg.Connection[Any],
+    query_embedding: Sequence[float] | np.ndarray,
+    top_k: int = 5,
+    language: str | None = None,
+    set_code: str | None = None,
+    register: bool = True,
+    ef_search: int | None = None,
+) -> list[CatalogMatch]:
+    """Ищет ближайшие карты в `cards_catalog` с дополнительными метаданными и ценами."""
+    select_cols = """
+        cards_catalog.external_id,
+        cards_catalog.name,
+        cards_catalog.set_name,
+        cards_catalog.card_number,
+        (cards_catalog.embedding <=> query_vec.target) AS cosine_distance,
+        cards_catalog.set_code,
+        cards_catalog.rarity,
+        cards_catalog.is_holo,
+        cards_catalog.reference_url,
+        cards_catalog.price_raw_usd,
+        cards_catalog.price_psa9_usd,
+        cards_catalog.price_psa10_usd
+    """
+    rows = _execute_similarity_query(
+        conn=conn,
+        query_embedding=query_embedding,
+        select_columns=select_cols,
+        top_k=top_k,
+        language=language,
+        set_code=set_code,
+        register=register,
+        ef_search=ef_search,
+    )
+
+    results: list[CatalogMatch] = []
+    for row in rows:
+        (
+            external_id,
+            name,
+            set_name,
+            card_number,
+            cosine_distance,
+            matched_set_code,
+            rarity,
+            is_holo,
+            reference_url,
+            price_raw_usd,
+            price_psa9_usd,
+            price_psa10_usd,
+        ) = row
+        results.append(
+            CatalogMatch(
+                card=IdentifiedCard(
+                    external_id=str(external_id),
+                    name=str(name),
+                    set_name=str(set_name),
+                    card_number=str(card_number),
+                    match_confidence=distance_to_confidence(float(cosine_distance)),
+                ),
+                set_code=str(matched_set_code),
+                rarity=str(rarity) if rarity is not None else None,
+                is_holo=bool(is_holo),
+                reference_url=str(reference_url),
+                price_raw_usd=float(price_raw_usd) if price_raw_usd is not None else None,
+                price_psa9_usd=float(price_psa9_usd) if price_psa9_usd is not None else None,
+                price_psa10_usd=float(price_psa10_usd) if price_psa10_usd is not None else None,
+            )
+        )
+    return results
+
+
+def get_card_reference_url(
+    conn: psycopg.Connection[Any],
+    external_id: str,
+) -> str | None:
+    """Возвращает `reference_url` эталонной карты по `external_id` или None."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT reference_url FROM cards_catalog WHERE external_id = %s LIMIT 1",
+            (external_id,),
+        )
+        row = cur.fetchone()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
