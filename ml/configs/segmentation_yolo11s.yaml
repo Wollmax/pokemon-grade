@@ -1,0 +1,44 @@
+# Конфигурация обучения YOLOv11s-seg под RTX 4070 Laptop GPU (8 GB VRAM)
+model: yolo11s-seg.pt
+data: data/processed/segmentation_yolo/data.yaml
+
+# Параметры под 8 GB VRAM
+imgsz: 640
+batch: 8
+nbs: 64
+amp: true
+device: 0
+workers: 0
+cache: false
+
+# Расписание обучения
+epochs: 60
+patience: 15
+optimizer: auto
+lr0: 0.01
+lrf: 0.01
+warmup_epochs: 3.0
+seed: 42
+deterministic: true
+
+# Аугментации под фото/видео карт Pokémon
+degrees: 15.0
+translate: 0.1
+scale: 0.25
+shear: 2.0
+perspective: 0.0005
+hsv_h: 0.015
+hsv_s: 0.4
+hsv_v: 0.3
+fliplr: 0.5
+flipud: 0.0
+mosaic: 0.4
+mixup: 0.0
+close_mosaic: 10
+
+# Выходные артефакты (игнорируются Git)
+project: runs/segment
+name: yolo11s_card_seg
+exist_ok: true
+plots: true
+save: true
