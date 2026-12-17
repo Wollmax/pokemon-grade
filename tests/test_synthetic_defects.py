@@ -16,7 +16,10 @@ from ml.data.synthetic_defects import (
     SyntheticReport,
     bbox_to_yolo_line,
     draw_corner_wear,
+    draw_crease,
     draw_edge_wear,
+    draw_print_line,
+    draw_stain,
     generate_dataset,
     main,
     render_defect,
@@ -25,7 +28,7 @@ from ml.data.synthetic_defects import (
 
 def test_class_ids_match_detector_order() -> None:
     """ID классов совпадают с порядком классов детектора."""
-    assert [DEFECT_NAME_TO_ID[n] for n in DEFAULT_CLASS_NAMES] == [0, 1, 2, 3, 5]
+    assert [DEFECT_NAME_TO_ID[n] for n in DEFAULT_CLASS_NAMES] == [0, 1, 2, 3, 4, 5, 6, 7]
 
 
 def test_bbox_to_yolo_line() -> None:
@@ -76,6 +79,30 @@ def test_edge_wear_touches_an_edge() -> None:
         )
 
 
+def test_new_drawers_are_deterministic_and_valid() -> None:
+    """print_line, crease и stain детерминированы и возвращают валидную рамку."""
+    drawers = (
+        ("print_line", draw_print_line, 4),
+        ("crease", draw_crease, 6),
+        ("stain", draw_stain, 7),
+    )
+    for class_name, drawer, expected_id in drawers:
+        for seed in range(10):
+            image_a = np.full((256, 256, 3), 128, dtype=np.uint8)
+            image_b = np.full((256, 256, 3), 128, dtype=np.uint8)
+            before = image_a.copy()
+
+            defect_a = drawer(image_a, np.random.default_rng(seed=seed))
+            defect_b = drawer(image_b, np.random.default_rng(seed=seed))
+
+            assert defect_a == defect_b
+            assert np.array_equal(image_a, image_b)
+            assert not np.array_equal(image_a, before)
+            assert defect_a.class_id == expected_id == DEFECT_NAME_TO_ID[class_name]
+            assert 0 <= defect_a.x1 < defect_a.x2 <= 256
+            assert 0 <= defect_a.y1 < defect_a.y2 <= 256
+
+
 def _make_clean_dir(tmp_path: Path) -> Path:
     """Создает временную папку с чистыми, битыми и посторонними файлами."""
     clean = tmp_path / "clean"
@@ -123,7 +150,7 @@ def test_generate_dataset_writes_images_labels_and_report(tmp_path: Path) -> Non
             parts = line.split()
             assert len(parts) == 5
             class_id = int(parts[0])
-            assert class_id in {0, 1, 2, 3, 5}
+            assert class_id in {0, 1, 2, 3, 4, 5, 6, 7}
             for value in parts[1:]:
                 numeric = float(value)
                 assert 0.0 <= numeric <= 1.0
@@ -173,3 +200,48 @@ def test_cli_runs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 
     missing_code = main(["--input-dir", str(tmp_path / "missing"), "--output-dir", str(out)])
     assert missing_code == 1
+
+
+def test_cli_runs_only_new_defect_classes(tmp_path: Path) -> None:
+    """CLI с --classes print_line crease stain пишет только классы 4, 6 и 7."""
+    clean = _make_clean_dir(tmp_path)
+    out = tmp_path / "cli_new_classes_out"
+
+    exit_code = main(
+        [
+            "--input-dir",
+            str(clean),
+            "--output-dir",
+            str(out),
+            "--classes",
+            "print_line",
+            "crease",
+            "stain",
+            "--copies",
+            "3",
+            "--seed",
+            "5",
+        ]
+    )
+    assert exit_code == 0
+
+    labels = sorted((out / "train" / "labels").glob("*.txt"))
+    assert labels
+    seen: set[int] = set()
+    for label_path in labels:
+        for line in label_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            assert len(parts) == 5
+            class_id = int(parts[0])
+            assert class_id in {4, 6, 7}
+            seen.add(class_id)
+    assert seen
+
+    report_lines = (out / "synthetic_report.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in report_lines]
+    generated = [rec for rec in records if "error" not in rec]
+    assert generated
+    for rec in generated:
+        for defect in rec["defects"]:
+            assert defect["class_id"] in {4, 6, 7}
+            assert defect["class_name"] in {"print_line", "crease", "stain"}

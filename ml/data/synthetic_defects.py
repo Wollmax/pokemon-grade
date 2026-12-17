@@ -22,7 +22,10 @@ DEFAULT_CLASS_NAMES: tuple[str, ...] = (
     "corner_wear",
     "edge_wear",
     "scratch",
+    "print_line",
     "dent",
+    "crease",
+    "stain",
 )
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 MIN_IMAGE_SIDE: int = 64
@@ -313,12 +316,140 @@ def draw_dent(image_bgr: NDArray[np.uint8], rng: np.random.Generator) -> Synthet
     return SyntheticDefect(DEFECT_NAME_TO_ID["dent"], x1, y1, x2, y2)
 
 
+def draw_print_line(image_bgr: NDArray[np.uint8], rng: np.random.Generator) -> SyntheticDefect:
+    """Наносит тонкую линию печати/валика с малым наклоном."""
+    height, width = image_bgr.shape[:2]
+    start_x = float(rng.uniform(0.0, float(width - 1)))
+    start_y = float(rng.uniform(0.0, float(height - 1)))
+    length = float(rng.uniform(30.0, 180.0))
+    angle = float(rng.uniform(-math.radians(8.0), math.radians(8.0)))
+    end_x = min(max(start_x + length * math.cos(angle), 0.0), float(width - 1))
+    end_y = min(max(start_y + length * math.sin(angle), 0.0), float(height - 1))
+
+    thickness = int(rng.integers(1, 4))
+    mask = np.zeros((height, width), dtype=np.uint8)
+    cv2.line(
+        mask,
+        (int(round(start_x)), int(round(start_y))),
+        (int(round(end_x)), int(round(end_y))),
+        255,
+        thickness,
+    )
+
+    if int(rng.integers(0, 2)) == 0:
+        color = (240, 240, 240)
+    else:
+        color = (40, 40, 40)
+    alpha = float(rng.uniform(0.45, 0.8))
+    _blend_whitening(image_bgr, mask, color, alpha)
+
+    half = thickness / 2.0
+    raw = (
+        min(start_x, end_x) - half,
+        min(start_y, end_y) - half,
+        max(start_x, end_x) + half,
+        max(start_y, end_y) + half,
+    )
+    x1, y1, x2, y2 = _make_bbox(*raw, width, height)
+    return SyntheticDefect(DEFECT_NAME_TO_ID["print_line"], x1, y1, x2, y2)
+
+
+def draw_crease(image_bgr: NDArray[np.uint8], rng: np.random.Generator) -> SyntheticDefect:
+    """Наносит тонкий залом/складку под случайным углом с легким размытием."""
+    height, width = image_bgr.shape[:2]
+    start_x = float(rng.uniform(0.0, float(width - 1)))
+    start_y = float(rng.uniform(0.0, float(height - 1)))
+    length = float(rng.uniform(40.0, 220.0))
+    angle = float(rng.uniform(0.0, 2.0 * math.pi))
+    end_x = min(max(start_x + length * math.cos(angle), 0.0), float(width - 1))
+    end_y = min(max(start_y + length * math.sin(angle), 0.0), float(height - 1))
+
+    thickness = int(rng.integers(1, 4))
+    mask = np.zeros((height, width), dtype=np.uint8)
+    cv2.line(
+        mask,
+        (int(round(start_x)), int(round(start_y))),
+        (int(round(end_x)), int(round(end_y))),
+        255,
+        thickness,
+    )
+    blurred = cv2.GaussianBlur(mask, (0, 0), 1.2)
+
+    if int(rng.integers(0, 2)) == 0:
+        color = (50, 50, 50)
+    else:
+        color = (230, 230, 230)
+    alpha = float(rng.uniform(0.35, 0.75))
+    _blend_whitening(image_bgr, blurred, color, alpha)
+
+    half = thickness / 2.0
+    raw = (
+        min(start_x, end_x) - half,
+        min(start_y, end_y) - half,
+        max(start_x, end_x) + half,
+        max(start_y, end_y) + half,
+    )
+    x1, y1, x2, y2 = _make_bbox(*raw, width, height)
+    return SyntheticDefect(DEFECT_NAME_TO_ID["crease"], x1, y1, x2, y2)
+
+
+def draw_stain(image_bgr: NDArray[np.uint8], rng: np.random.Generator) -> SyntheticDefect:
+    """Наносит желтовато-коричневое пятно из нескольких перекрывающихся эллипсов."""
+    height, width = image_bgr.shape[:2]
+    center_x = int(rng.integers(0, width))
+    center_y = int(rng.integers(0, height))
+    ellipse_count = int(rng.integers(2, 5))
+
+    mask = np.zeros((height, width), dtype=np.uint8)
+    min_x = float(width)
+    min_y = float(height)
+    max_x = 0.0
+    max_y = 0.0
+
+    for _ in range(ellipse_count):
+        rx = int(rng.integers(8, 36))
+        ry = int(rng.integers(8, 36))
+        angle = float(rng.uniform(0.0, 180.0))
+        offset_x = int(rng.integers(-10, 11))
+        offset_y = int(rng.integers(-10, 11))
+        ell_x = center_x + offset_x
+        ell_y = center_y + offset_y
+        cv2.ellipse(
+            mask,
+            (ell_x, ell_y),
+            (rx, ry),
+            angle,
+            0.0,
+            360.0,
+            255,
+            -1,
+        )
+
+        rad = math.radians(angle)
+        ext_x = math.sqrt((rx * math.cos(rad)) ** 2 + (ry * math.sin(rad)) ** 2)
+        ext_y = math.sqrt((rx * math.sin(rad)) ** 2 + (ry * math.cos(rad)) ** 2)
+        min_x = min(min_x, ell_x - ext_x)
+        max_x = max(max_x, ell_x + ext_x)
+        min_y = min(min_y, ell_y - ext_y)
+        max_y = max(max_y, ell_y + ext_y)
+
+    blurred = cv2.GaussianBlur(mask, (0, 0), 3.0)
+    alpha = float(rng.uniform(0.25, 0.55))
+    _blend_whitening(image_bgr, blurred, (60, 130, 190), alpha)
+
+    x1, y1, x2, y2 = _make_bbox(min_x, min_y, max_x, max_y, width, height)
+    return SyntheticDefect(DEFECT_NAME_TO_ID["stain"], x1, y1, x2, y2)
+
+
 _DRAWERS = {
     "whitening": draw_whitening,
     "corner_wear": draw_corner_wear,
     "edge_wear": draw_edge_wear,
     "scratch": draw_scratch,
+    "print_line": draw_print_line,
     "dent": draw_dent,
+    "crease": draw_crease,
+    "stain": draw_stain,
 }
 
 
