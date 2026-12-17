@@ -19,7 +19,7 @@
 **Цель:** собрать эталонную базу для поиска карт и первую чистую выборку для обучения.
 
 - [x] Загрузить каталог карт (TCGdex / Scrydex / Kaggle) и прогнать через `DINOv2-base` в таблицу `cards_catalog` (`pgvector`) — 20 906 карт, `Top-1: 94.0%`, `Top-3: 98.0%`
-- [ ] Собрать стартовый пул размеченных фото (Roboflow + сканы сертификатов PSA/CGC/TAG + свои raw-карты) — открыто (`phase1-datasets-download` в `review`, PR #23 проверяет 2 набора Hugging Face без разметки; таблица `dataset_samples` пуста; `register_dataset_samples.py` из PR #22 требует follow-up на чанкинг под Supabase Session Pooler)
+- [ ] Собрать стартовый пул размеченных фото (Roboflow + сканы сертификатов PSA/CGC/TAG + свои raw-карты) — открыто (`ml/data/inspect_dataset.py` готов в PR #23, проверены 2 набора Hugging Face без разметки; таблица `dataset_samples` пуста; `register_dataset_samples.py` из PR #22 требует follow-up на чанкинг под Supabase Session Pooler)
 - [x] Реализовать скрипт дедупликации и автофильтрации размытых/пересвеченных фото — `ml/data/blur_filter.py` (PR #13), `ml/data/dedup_images.py` (PR #17), `ml/data/glare_filter.py` (PR #20), `ml/data/upload_datasets.py` (PR #21)
 - [x] Разделить выборку на `train` / `val` / `test` (стратифицированно по грейдам, без утечки одной карты в разные сплиты) — `ml/data/split_manifest.py`, PR #9
 
