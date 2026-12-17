@@ -55,15 +55,22 @@ def export_defects_to_onnx(
     imgsz: int = 640,
     opset: int = 17,
     simplify: bool = True,
+    dynamic: bool = True,
 ) -> Path:
-    """Экспортирует `.pt` веса YOLOv11m в ONNX (`opset=17`, `simplify=True`)."""
+    """Экспортирует `.pt` веса YOLOv11m в ONNX (`opset=17`, `simplify=True`, `dynamic=True`)."""
     from ultralytics import YOLO
 
     if not weights_path.is_file():
         raise FileNotFoundError(f"Файл весов не найден: {weights_path}")
 
     model = YOLO(str(weights_path))
-    exported = model.export(format="onnx", imgsz=imgsz, opset=opset, simplify=simplify)
+    exported = model.export(
+        format="onnx",
+        imgsz=imgsz,
+        opset=opset,
+        simplify=simplify,
+        dynamic=dynamic,
+    )
     exported_path = Path(str(exported))
     if not exported_path.is_file():
         raise FileNotFoundError(f"ONNX-файл после экспорта не найден: {exported_path}")
@@ -104,6 +111,22 @@ def verify_onnx_defect_contract(
             f"Нарушен контракт ONNX-выхода: ожидалось (1, {expected_channels}, N), "
             f"получено {out_arr.shape}"
         )
+
+    batch_dim = shape[0] if len(shape) >= 1 else 1
+    is_dynamic = len(shape) >= 1 and (
+        batch_dim is None
+        or isinstance(batch_dim, str)
+        or (isinstance(batch_dim, int) and batch_dim <= 0)
+    )
+    if is_dynamic:
+        dummy_b2 = np.zeros((2, 3, in_h, in_w), dtype=np.float32)
+        outputs_b2 = session.run(None, {input_meta.name: dummy_b2})
+        out_b2 = np.asarray(outputs_b2[0]) if outputs_b2 else np.empty((0,))
+        if out_b2.ndim != 3 or out_b2.shape[0] != 2 or out_b2.shape[1] != expected_channels:
+            raise RuntimeError(
+                "Нарушен контракт динамического батча ONNX: "
+                f"ожидалось (2, {expected_channels}, N), получено {out_b2.shape}"
+            )
     return tuple(int(dim) for dim in out_arr.shape)
 
 
@@ -272,6 +295,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--trained-by", type=str, default="lead_pc_4070")
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--opset", type=int, default=17)
+    parser.add_argument(
+        "--static", action="store_true", help="Экспортировать со статическим batch=1"
+    )
     parser.add_argument("--conf-threshold", type=float, default=0.25)
     parser.add_argument("--skip-upload", action="store_true")
     parser.add_argument("--skip-db", action="store_true")
@@ -288,6 +314,7 @@ def main() -> None:
         imgsz=args.imgsz,
         opset=args.opset,
         simplify=True,
+        dynamic=not args.static,
     )
 
     if args.front_image is not None and args.back_image is not None:

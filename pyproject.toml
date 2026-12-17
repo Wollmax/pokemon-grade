@@ -29,6 +29,9 @@ backend = [
     "onnxruntime>=1.18,<2.0",
     "lightgbm>=4.3,<5.0",
 ]
+gpu = [
+    "onnxruntime-gpu>=1.18,<2.0",
+]
 ml = [
     "torch>=2.3,<3.0",
     "torchvision>=0.18,<1.0",
