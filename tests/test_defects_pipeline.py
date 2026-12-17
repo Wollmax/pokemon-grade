@@ -170,7 +170,15 @@ def test_prepare_defects_dataset_deduplicates_crops_and_builds_8_classes(tmp_pat
 
     summary = json.loads(stats.summary_json_path.read_text(encoding="utf-8"))
     assert summary["class_schema_nc"] == 8
+    assert summary["edge_segment_length"] == 640
     assert set(summary["active_classes_v01"]) == {"corner_wear", "edge_wear", "scratch"}
+
+    # Проверяем, что полосы краёв нарезаны сегментами 640x256 / 256x640, а не 1500x256
+    edge_imgs = list((out_dir / "test" / "images").glob("*_edge_*.jpg"))
+    assert edge_imgs
+    for edge_img in edge_imgs:
+        with Image.open(edge_img) as im:
+            assert max(im.size) == 640 and min(im.size) == 256
 
     # Проверяем, что в кропах нет класса 0 (Card)
     for lbl_file in out_dir.rglob("*.txt"):

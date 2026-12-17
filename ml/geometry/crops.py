@@ -30,6 +30,7 @@ from shared.contracts import NormalizedBBox
 
 CORNER_CROP_SIZE: int = 512
 DEFAULT_EDGE_WIDTH: int = 256
+DEFAULT_EDGE_SEGMENT_LENGTH: int = 640
 DEFAULT_SURFACE_TILE_SIZE: int = 640
 DEFAULT_SURFACE_OVERLAP: float = 0.25
 
@@ -215,20 +216,48 @@ def generate_edge_crops(
     image: NDArray[Any],
     *,
     edge_width: int = DEFAULT_EDGE_WIDTH,
+    segment_length: int | None = None,
+    segment_overlap: float = DEFAULT_SURFACE_OVERLAP,
     canonical_size: tuple[int, int] = CANONICAL_SIZE,
 ) -> tuple[CropRegion, ...]:
-    """Нарезает 4 полные полосы краев без даунскейла."""
+    """Нарезает 4 полосы краев без даунскейла (опционально — сегментами с перекрытием)."""
     img, width, height = _validate_canonical_scan(image, canonical_size=canonical_size)
     strip = int(edge_width)
     if strip < 2 or strip > min(width, height):
         raise GeometryError(f"edge_width={strip} должен быть в диапазоне [2, {min(width, height)}]")
 
-    specs = (
-        ("edge_top", 0, 0, width, strip),
-        ("edge_bottom", 0, height - strip, width, height),
-        ("edge_left", 0, 0, strip, height),
-        ("edge_right", width - strip, 0, width, height),
-    )
+    if segment_length is None:
+        specs: list[tuple[str, int, int, int, int]] = [
+            ("edge_top", 0, 0, width, strip),
+            ("edge_bottom", 0, height - strip, width, height),
+            ("edge_left", 0, 0, strip, height),
+            ("edge_right", width - strip, 0, width, height),
+        ]
+    else:
+        seg_len = int(segment_length)
+        if seg_len < 2:
+            raise GeometryError(f"segment_length={seg_len} должен быть >= 2 px")
+        ov = float(segment_overlap)
+        if not np.isfinite(ov) or ov < 0.0 or ov >= 1.0:
+            raise GeometryError(
+                f"segment_overlap должен быть в диапазоне [0.0, 1.0), получено {segment_overlap}"
+            )
+
+        seg_w = min(width, seg_len)
+        seg_h = min(height, seg_len)
+        xs = _compute_axis_tile_starts(width, seg_w, ov)
+        ys = _compute_axis_tile_starts(height, seg_h, ov)
+
+        specs = []
+        for idx, x1 in enumerate(xs):
+            specs.append((f"edge_top_{idx}", x1, 0, x1 + seg_w, strip))
+        for idx, x1 in enumerate(xs):
+            specs.append((f"edge_bottom_{idx}", x1, height - strip, x1 + seg_w, height))
+        for idx, y1 in enumerate(ys):
+            specs.append((f"edge_left_{idx}", 0, y1, strip, y1 + seg_h))
+        for idx, y1 in enumerate(ys):
+            specs.append((f"edge_right_{idx}", width - strip, y1, width, y1 + seg_h))
+
     return tuple(
         _slice_crop(
             img,
@@ -287,11 +316,13 @@ def generate_all_crops(
     *,
     corner_size: int = CORNER_CROP_SIZE,
     edge_width: int = DEFAULT_EDGE_WIDTH,
+    edge_segment_length: int | None = None,
+    edge_segment_overlap: float = DEFAULT_SURFACE_OVERLAP,
     tile_size: int | tuple[int, int] = DEFAULT_SURFACE_TILE_SIZE,
     overlap: float = DEFAULT_SURFACE_OVERLAP,
     canonical_size: tuple[int, int] = CANONICAL_SIZE,
 ) -> CardCropsBundle:
-    """Генерирует полный набор кропов (4 угла, 4 края, тайлы поверхности) для одного скана."""
+    """Генерирует полный набор кропов (4 угла, края/сегменты краев, тайлы поверхности)."""
     corners = generate_corner_crops(
         image,
         corner_size=corner_size,
@@ -300,6 +331,8 @@ def generate_all_crops(
     edges = generate_edge_crops(
         image,
         edge_width=edge_width,
+        segment_length=edge_segment_length,
+        segment_overlap=edge_segment_overlap,
         canonical_size=canonical_size,
     )
     surface_tiles = generate_surface_tiles(

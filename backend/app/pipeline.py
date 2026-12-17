@@ -28,7 +28,7 @@ from backend.app.inference import (
 from backend.app.model_registry import FALLBACK_BUNDLE_VERSION, ModelRegistry, ModelStage
 from backend.app.pricing import CompositePriceProvider, PriceProvider, calculate_grading_roi
 from ml.geometry.centering import compute_centering
-from ml.geometry.crops import generate_all_crops
+from ml.geometry.crops import DEFAULT_EDGE_SEGMENT_LENGTH, generate_all_crops
 from ml.geometry.homography import CANONICAL_HEIGHT, CANONICAL_WIDTH, GeometryError, rectify_card
 from shared.contracts import (
     CardSide,
@@ -182,8 +182,14 @@ class GradingPipeline:
 
         identified_card = self._identify_card(rect_front.warped_image)
 
-        front_crops = generate_all_crops(rect_front.warped_image)
-        back_crops = generate_all_crops(rect_back.warped_image)
+        front_crops = generate_all_crops(
+            rect_front.warped_image,
+            edge_segment_length=DEFAULT_EDGE_SEGMENT_LENGTH,
+        )
+        back_crops = generate_all_crops(
+            rect_back.warped_image,
+            edge_segment_length=DEFAULT_EDGE_SEGMENT_LENGTH,
+        )
         defects = [
             *self.defect_detector.detect(rect_front.warped_image, CardSide.FRONT, front_crops),
             *self.defect_detector.detect(rect_back.warped_image, CardSide.BACK, back_crops),
