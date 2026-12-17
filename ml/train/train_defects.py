@@ -102,19 +102,23 @@ def _extract_detection_metrics(
 def train_defects(
     config_path: Path = DEFAULT_CONFIG_PATH,
     *,
+    weights_override: Path | None = None,
     data_override: Path | None = None,
     epochs_override: int | None = None,
     batch_override: int | None = None,
     device_override: str | int | None = None,
     name_override: str | None = None,
+    lr0_override: float | None = None,
+    cos_lr: bool | None = None,
     resume_weights: Path | None = None,
     time_hours: float | None = None,
 ) -> DefectsTrainSummary:
-    """Запускает обучение (или дообучение с `--resume`) `ultralytics.YOLO` по YAML-конфигу с AMP."""
+    """Запускает обучение (или дообучение с `--resume` / `--weights`) `ultralytics.YOLO`."""
     from ultralytics import YOLO
 
     cfg = load_train_config(config_path)
-    model_name = str(cfg.pop("model"))
+    model_name = str(weights_override) if weights_override is not None else str(cfg.pop("model"))
+    cfg.pop("model", None)
     if data_override is not None:
         cfg["data"] = str(data_override)
     if epochs_override is not None:
@@ -125,6 +129,10 @@ def train_defects(
         cfg["device"] = device_override
     if name_override is not None:
         cfg["name"] = name_override
+    if lr0_override is not None:
+        cfg["lr0"] = float(lr0_override)
+    if cos_lr is not None:
+        cfg["cos_lr"] = bool(cos_lr)
 
     # Обязательный AMP для RTX 4070 Laptop GPU (8 GB VRAM).
     cfg["amp"] = bool(cfg.get("amp", True))
@@ -216,11 +224,14 @@ def train_defects(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Обучение YOLOv11m детектора дефектов по YAML.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--weights", type=Path, default=None)
     parser.add_argument("--data", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--name", type=str, default=None)
+    parser.add_argument("--lr0", type=float, default=None)
+    parser.add_argument("--cos-lr", action="store_true")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--time", type=float, default=None)
     return parser.parse_args()
@@ -234,11 +245,14 @@ def main() -> None:
         device = int(device)
     summary = train_defects(
         config_path=args.config,
+        weights_override=args.weights,
         data_override=args.data,
         epochs_override=args.epochs,
         batch_override=args.batch,
         device_override=device,
         name_override=args.name,
+        lr0_override=args.lr0,
+        cos_lr=True if args.cos_lr else None,
         resume_weights=args.resume,
         time_hours=args.time,
     )
