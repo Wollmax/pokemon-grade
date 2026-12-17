@@ -23,7 +23,7 @@ import numpy as np
 from backend.app.inference import (
     CardSegmenter,
     DefectDetector,
-    build_defect_detector,
+    OnnxDefectDetector,
     build_segmenter,
 )
 from ml.data.upload_datasets import dataset_key
@@ -293,7 +293,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = _build_parser().parse_args(argv)
     segmenter = build_segmenter(args.seg_model)
-    defect_detector = build_defect_detector(args.defects_model)
+    if args.defects_model is not None and args.defects_model.is_file():
+        defect_detector: DefectDetector = OnnxDefectDetector(
+            args.defects_model,
+            conf_threshold=args.conf,
+        )
+    else:
+        from backend.app.inference import build_defect_detector
+
+        defect_detector = build_defect_detector(args.defects_model)
 
     report = autolabel_manifest(
         args.input_dir,
