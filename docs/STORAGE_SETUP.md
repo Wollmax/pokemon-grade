@@ -10,7 +10,7 @@
 
 1. Создайте бесплатный проект в [Supabase](https://supabase.com/) (выберите ближайший регион, например `eu-central-1` / Frankfurt, и сохраните пароль от базы данных).
 2. Откройте в левом меню **SQL Editor** → **New query**.
-3. Скопируйте содержимое файла `db/schema.sql` из корня репозитория и нажмите **Run** — это включит расширение `vector` (`pgvector`) и создаст все 5 таблиц (`cards_catalog`, `dataset_samples`, `defect_annotations`, `model_runs`, `grading_requests`).
+3. Скопируйте содержимое файла `db/schema.sql` из корня репозитория и нажмите **Run** — это включит расширение `vector` (`pgvector`) и создаст все 6 таблиц (`cards_catalog`, `dataset_samples`, `defect_annotations`, `model_runs`, `grading_requests`, `agent_tasks`).
 4. Нажмите кнопку **Connect** в верхней панели проекта и скопируйте строку подключения для **Session Pooler** (порт `5432`, IPv4) в формате PostgreSQL URI.
 5. Обязательно убедитесь, что в конце строки указано `?sslmode=require`, например:
    ```text
@@ -66,7 +66,7 @@
    ```bash
    python scripts/verify_infra.py --check-db --check-s3 --init-prefixes
    ```
-   Ожидаемый результат — статусы `[OK]` для БД (проверено соединение, `pgvector` и 5 таблиц) и для бакета B2 (созданы или найдены префиксы `datasets/` и `models/`).
+   Ожидаемый результат — статусы `[OK]` для БД (проверено соединение, `pgvector` и 5 основных таблиц; таблица координации `agent_tasks` создается схемой или командой `python scripts/tasks.py init`) и для бакета B2 (созданы или найдены префиксы `datasets/` и `models/`).
 
 ---
 
