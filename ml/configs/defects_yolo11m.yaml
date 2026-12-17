@@ -4,7 +4,7 @@ data: data/processed/defects_yolo_v02/data.yaml
 
 # Параметры под 8 GB VRAM и Windows
 imgsz: 640
-batch: 8
+batch: 4
 nbs: 64
 amp: true
 device: 0
@@ -17,9 +17,9 @@ patience: 6
 optimizer: auto
 lr0: 0.01
 lrf: 0.01
-warmup_epochs: 3.0
+warmup_epochs: 1.0
 seed: 42
-deterministic: true
+deterministic: false
 
 # Щадящие аугментации под мелкие дефекты (без размывания углов/царапин)
 degrees: 5.0

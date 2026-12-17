@@ -2,7 +2,7 @@
 
 Читает JSONL-манифест с метаданными и ground-truth грейдами, валидирует
 локальные файлы относительно ``--input-dir``, формирует ключи объектов B2 в
-том же формате, что ``ml/data/upload_datasets.py``, и одним батчевым INSERT
+том же формате, что ``ml/data/upload_datasets.py``, и батчевыми INSERT-чанками
 регистрирует строки в Supabase (либо выполняет только валидацию при
 ``--dry-run``).
 """
@@ -21,6 +21,7 @@ from typing import Any
 from ml.data.upload_datasets import dataset_key
 
 DEFAULT_DATASETS_PREFIX: str = "datasets"
+MAX_INSERT_CHUNK_BYTES: int = 12_000
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 VALID_QUALITY_FLAGS: frozenset[str] = frozenset({"ok", "blurry", "glare", "rejected"})
 
@@ -334,47 +335,109 @@ def build_sample_rows(
     return BuildResult(rows=rows, skipped=skipped, errors=errors)
 
 
-def insert_dataset_samples(
-    conn: Any,
-    rows: Sequence[DatasetSampleRow],
-) -> tuple[int, int]:
-    """Вставляет строки в dataset_samples одним multi-row INSERT.
+def _row_params(row: DatasetSampleRow) -> tuple[object, ...]:
+    """Возвращает параметры одной строки в порядке placeholders INSERT-запроса."""
+    return (
+        row.source,
+        row.source_cert_number,
+        row.is_slabbed,
+        row.front_image_key,
+        row.back_image_key,
+        row.grading_company,
+        row.ground_truth_grade,
+        row.quality_flag,
+    )
 
-    Возвращает ``(inserted, skipped_existing)``. Идемпотентность по
-    ``ON CONFLICT (grading_company, source_cert_number) DO NOTHING``
-    гарантирована только для строк с непустой парой
-    ``(grading_company, source_cert_number)``. Строки без сертификата
-    (хотя бы одно поле ``None``) не защищены уникальным ограничением и при
-    повторном запуске будут вставлены снова — их повторно не импортировать.
-    """
-    if not rows:
-        return 0, 0
 
-    row_placeholder = "(%s, %s, %s, %s, %s, %s, %s, 'unassigned', %s)"
-    values_sql = ", ".join(row_placeholder for _ in rows)
-    sql = (
+def _build_insert_sql(row_count: int) -> str:
+    """Строит INSERT-запрос с защитой от дублей по front_image_key и сертификату."""
+    row_placeholder = "(%s, %s, %s, %s, %s, %s, %s, %s)"
+    values_sql = ",\n        ".join(row_placeholder for _ in range(row_count))
+    return (
         "INSERT INTO dataset_samples (\n"
         "    source, source_cert_number, is_slabbed, front_image_key, back_image_key,\n"
         "    grading_company, ground_truth_grade, split, quality_flag\n"
-        f") VALUES {values_sql}\n"
+        ")\n"
+        "SELECT\n"
+        "    v.source::text, v.source_cert_number::text, v.is_slabbed::boolean,\n"
+        "    v.front_image_key::text, v.back_image_key::text,\n"
+        "    v.grading_company::text, v.ground_truth_grade::numeric(3, 1),\n"
+        "    'unassigned', v.quality_flag::text\n"
+        "FROM (VALUES\n"
+        f"        {values_sql}\n"
+        ") AS v(\n"
+        "    source, source_cert_number, is_slabbed, front_image_key, back_image_key,\n"
+        "    grading_company, ground_truth_grade, quality_flag\n"
+        ")\n"
+        "WHERE NOT EXISTS (\n"
+        "    SELECT 1 FROM dataset_samples d WHERE d.front_image_key = v.front_image_key\n"
+        ")\n"
         "ON CONFLICT (grading_company, source_cert_number) DO NOTHING\n"
         "RETURNING id"
     )
 
-    params: list[object] = []
+
+def _estimate_chunk_bytes(rows: Sequence[DatasetSampleRow]) -> int:
+    """Оценивает исходящий объём SQL-текста и параметров для чанка в UTF-8 байтах."""
+    total = len(_build_insert_sql(len(rows)).encode("utf-8"))
     for row in rows:
-        params.extend(
-            (
-                row.source,
-                row.source_cert_number,
-                row.is_slabbed,
-                row.front_image_key,
-                row.back_image_key,
-                row.grading_company,
-                row.ground_truth_grade,
-                row.quality_flag,
-            )
-        )
+        for value in _row_params(row):
+            total += len(str(value).encode("utf-8"))
+    return total
+
+
+def split_into_chunks(
+    rows: Sequence[DatasetSampleRow],
+    max_bytes: int = MAX_INSERT_CHUNK_BYTES,
+) -> list[list[DatasetSampleRow]]:
+    """Жадно разбивает строки на чанки, помещающиеся в лимит трафика Session Pooler.
+
+    Одиночная строка, превышающая ``max_bytes``, попадает в отдельный чанк.
+    Порядок строк сохраняется.
+    """
+    chunks: list[list[DatasetSampleRow]] = []
+    current: list[DatasetSampleRow] = []
+    for row in rows:
+        if not current:
+            current = [row]
+            continue
+        candidate = [*current, row]
+        if _estimate_chunk_bytes(candidate) <= max_bytes:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = [row]
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def insert_dataset_samples(
+    conn: Any,
+    rows: Sequence[DatasetSampleRow],
+) -> tuple[int, int]:
+    """Вставляет строки в dataset_samples одним multi-row INSERT-запросом.
+
+    Возвращает ``(inserted, skipped_existing)``. Строки с уже существующим
+    ``front_image_key`` отфильтровываются через ``NOT EXISTS``, дубли
+    ``front_image_key`` внутри пачки отбрасываются в Python, а конфликты по
+    ``(grading_company, source_cert_number)`` игнорируются через ``ON CONFLICT``.
+    """
+    if not rows:
+        return 0, 0
+
+    unique_rows: list[DatasetSampleRow] = []
+    seen_front_keys: set[str] = set()
+    for row in rows:
+        if row.front_image_key in seen_front_keys:
+            continue
+        seen_front_keys.add(row.front_image_key)
+        unique_rows.append(row)
+
+    sql = _build_insert_sql(len(unique_rows))
+    params: list[object] = []
+    for row in unique_rows:
+        params.extend(_row_params(row))
 
     with conn.cursor() as cur:
         cur.execute(sql, params)
@@ -408,19 +471,23 @@ def register_dataset_samples(
     inserted = 0
 
     if not dry_run and prepared > 0:
-        owned_conn = conn is None
+        chunks = split_into_chunks(build_result.rows)
         if conn is None:
-            from backend.app.db import get_db_connection
+            for chunk in chunks:
+                from backend.app.db import get_db_connection
 
-            active_conn = get_db_connection()
+                active_conn = get_db_connection()
+                try:
+                    chunk_inserted, chunk_skipped = insert_dataset_samples(active_conn, chunk)
+                finally:
+                    active_conn.close()
+                inserted += chunk_inserted
+                skipped += chunk_skipped
         else:
-            active_conn = conn
-        try:
-            inserted, skipped_existing = insert_dataset_samples(active_conn, build_result.rows)
-            skipped += skipped_existing
-        finally:
-            if owned_conn:
-                active_conn.close()
+            for chunk in chunks:
+                chunk_inserted, chunk_skipped = insert_dataset_samples(conn, chunk)
+                inserted += chunk_inserted
+                skipped += chunk_skipped
 
     return RegisterReport(
         dataset=dataset,

@@ -12,7 +12,12 @@ import pytest
 import yaml
 from PIL import Image
 
-from backend.app.inference import DEFECT_CLASS_ORDER, OnnxDefectDetector, SegmentationOutput
+from backend.app.inference import (
+    DEFECT_CLASS_ORDER,
+    OnnxDefectDetector,
+    SegmentationOutput,
+    _default_ort_providers,
+)
 from ml.data.prepare_defects_dataset import (
     CandidateDefectSample,
     SourceDefectBox,
@@ -21,7 +26,12 @@ from ml.data.prepare_defects_dataset import (
     prepare_defects_dataset,
     validate_no_split_leakage,
 )
-from ml.geometry.crops import CropKind, CropRegion, generate_all_crops
+from ml.geometry.crops import (
+    DEFAULT_EDGE_SEGMENT_LENGTH,
+    CropKind,
+    CropRegion,
+    generate_all_crops,
+)
 from ml.train.train_defects import load_train_config
 from shared.contracts import CardSide, DefectType, NormalizedBBox
 
@@ -199,17 +209,18 @@ def test_load_defects_yaml_config() -> None:
 
 
 class _FakeMeta:
-    def __init__(self, name: str, shape: list[int]) -> None:
+    def __init__(self, name: str, shape: list[Any]) -> None:
         self.name = name
         self.shape = shape
 
 
 class _CallbackOrtSession:
-    def __init__(self, fn: Any) -> None:
+    def __init__(self, fn: Any, input_shape: list[Any] | None = None) -> None:
         self._fn = fn
+        self._input_shape = input_shape or [1, 3, 640, 640]
 
     def get_inputs(self) -> list[_FakeMeta]:
-        return [_FakeMeta("images", [1, 3, 640, 640])]
+        return [_FakeMeta("images", self._input_shape)]
 
     def run(self, output_names: Any, input_feed: dict[str, Any]) -> list[np.ndarray]:
         _ = output_names
@@ -324,3 +335,89 @@ def test_onnx_defect_detector_cross_crop_nms_and_legacy_format(
     defects = detector.detect(scan, CardSide.FRONT, bundle)
     assert len(defects) < len(bundle.all_crops)
     assert all(d.defect_type == DefectType.CORNER_WEAR for d in defects)
+
+
+def test_onnx_defect_detector_batches_crops_when_dynamic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_batch_sizes: list[int] = []
+
+    def _predict_batch(blob: np.ndarray) -> np.ndarray:
+        assert blob.ndim == 4 and blob.shape[1:] == (3, 640, 640)
+        bsz = int(blob.shape[0])
+        seen_batch_sizes.append(bsz)
+        out = np.zeros((bsz, 12, 1), dtype=np.float32)
+        for i in range(bsz):
+            out[i, 0, 0] = 320.0
+            out[i, 1, 0] = 320.0
+            out[i, 2, 0] = 64.0
+            out[i, 3, 0] = 64.0
+            out[i, 4 + 2, 0] = 0.85
+        return out
+
+    monkeypatch.setattr(
+        "backend.app.inference.ort.InferenceSession",
+        lambda *args, **kwargs: _CallbackOrtSession(
+            _predict_batch,
+            input_shape=["batch", 3, 640, 640],
+        ),
+    )
+
+    detector = OnnxDefectDetector("dynamic_defects.onnx", batch_size=8, conf_threshold=0.25)
+    assert detector.supports_dynamic_batch is True
+
+    scan = np.zeros((2100, 1500, 3), dtype=np.uint8)
+    bundle = generate_all_crops(scan, edge_segment_length=DEFAULT_EDGE_SEGMENT_LENGTH)
+    assert len(bundle.all_crops) == 35
+
+    defects = detector.detect(scan, CardSide.FRONT, bundle)
+    assert seen_batch_sizes == [8, 8, 8, 8, 3]
+    assert defects
+    assert all(d.defect_type == DefectType.EDGE_WEAR for d in defects)
+
+
+def test_onnx_defect_detector_falls_back_to_single_for_static_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_batch_sizes: list[int] = []
+
+    def _predict_single(blob: np.ndarray) -> np.ndarray:
+        seen_batch_sizes.append(int(blob.shape[0]))
+        return np.zeros((1, 12, 0), dtype=np.float32)
+
+    monkeypatch.setattr(
+        "backend.app.inference.ort.InferenceSession",
+        lambda *args, **kwargs: _CallbackOrtSession(
+            _predict_single,
+            input_shape=[1, 3, 640, 640],
+        ),
+    )
+
+    detector = OnnxDefectDetector("static_defects.onnx", batch_size=8)
+    assert detector.supports_dynamic_batch is False
+
+    scan = np.zeros((2100, 1500, 3), dtype=np.uint8)
+    bundle = generate_all_crops(scan, edge_segment_length=DEFAULT_EDGE_SEGMENT_LENGTH)
+    assert detector.detect(scan, CardSide.BACK, bundle) == []
+    assert seen_batch_sizes == [1] * len(bundle.all_crops)
+
+
+def test_default_ort_providers_prefers_cuda_and_dml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("backend.app.inference._preload_gpu_dlls", lambda: None)
+    monkeypatch.setattr(
+        "backend.app.inference.ort.get_available_providers",
+        lambda: ["CPUExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider"],
+    )
+    assert _default_ort_providers() == [
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+
+    monkeypatch.setattr(
+        "backend.app.inference.ort.get_available_providers",
+        lambda: ["AzureExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert _default_ort_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
