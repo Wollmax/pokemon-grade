@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -127,14 +128,66 @@ class GradeAggregator(Protocol):
     ) -> GradeAggregationOutput: ...
 
 
+_GPU_DLLS_PRELOADED = False
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _preload_gpu_dlls() -> None:
+    """Однократно регистрирует CUDA/cuDNN DLL (через ORT или `torch/lib`) на Windows."""
+    global _GPU_DLLS_PRELOADED
+    if _GPU_DLLS_PRELOADED:
+        return
+    _GPU_DLLS_PRELOADED = True
+
+    available = set(ort.get_available_providers())
+    if "CUDAExecutionProvider" not in available:
+        return
+
+    preload_fn = getattr(ort, "preload_dlls", None)
+    if callable(preload_fn):
+        try:
+            preload_fn()
+        except Exception:
+            pass
+
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        try:
+            import importlib.util
+
+            spec = importlib.util.find_spec("torch")
+            if spec and spec.origin:
+                torch_lib = Path(spec.origin).parent / "lib"
+                if torch_lib.is_dir():
+                    lib_str = str(torch_lib)
+                    if lib_str not in os.environ.get("PATH", ""):
+                        os.environ["PATH"] = lib_str + os.pathsep + os.environ.get("PATH", "")
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(lib_str))
+        except Exception:
+            pass
+
+
 def _default_ort_providers() -> list[str]:
+    _preload_gpu_dlls()
     available = ort.get_available_providers()
     providers: list[str] = []
-    if "CUDAExecutionProvider" in available:
-        providers.append("CUDAExecutionProvider")
-    if "CPUExecutionProvider" in available:
-        providers.append("CPUExecutionProvider")
+    for candidate in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"):
+        if candidate in available:
+            providers.append(candidate)
     return providers or list(available)
+
+
+def _build_ort_session_options() -> ort.SessionOptions:
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    raw_threads = os.getenv("ORT_INTRA_OP_THREADS", "").strip()
+    if raw_threads:
+        try:
+            threads = int(raw_threads)
+            if threads > 0:
+                opts.intra_op_num_threads = threads
+        except ValueError:
+            pass
+    return opts
 
 
 def _create_inner_mask_from_card_mask(
@@ -275,6 +328,7 @@ class OnnxCardSegmenter:
         self.conf_threshold = conf_threshold
         self.session = ort.InferenceSession(
             str(self.model_path),
+            sess_options=_build_ort_session_options(),
             providers=providers or _default_ort_providers(),
         )
         input_meta = self.session.get_inputs()[0]
@@ -473,17 +527,26 @@ class OnnxDefectDetector:
         providers: list[str] | None = None,
         conf_threshold: float = 0.25,
         nms_iou_threshold: float = 0.45,
+        batch_size: int = 8,
     ) -> None:
         self.model_path = Path(model_path)
         self.conf_threshold = conf_threshold
         self.nms_iou_threshold = nms_iou_threshold
+        self.batch_size = max(1, int(batch_size))
         self.session = ort.InferenceSession(
             str(self.model_path),
+            sess_options=_build_ort_session_options(),
             providers=providers or _default_ort_providers(),
         )
         input_meta = self.session.get_inputs()[0]
         self.input_name = input_meta.name
         shape = input_meta.shape
+        batch_dim = shape[0] if len(shape) >= 1 else 1
+        self.supports_dynamic_batch = len(shape) >= 1 and (
+            batch_dim is None
+            or isinstance(batch_dim, str)
+            or (isinstance(batch_dim, int) and batch_dim <= 0)
+        )
         self.input_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
         self.input_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
 
@@ -585,14 +648,42 @@ class OnnxDefectDetector:
         crops: CardCropsBundle,
     ) -> list[DetectedDefect]:
         _ = scan_1500x2100
+        all_crops = crops.all_crops
+        if not all_crops:
+            return []
+
         raw_detections: list[DetectedDefect] = []
-        for crop in crops.all_crops:
-            blob, meta = self._preprocess_crop_letterbox(crop.image)
-            outputs = self.session.run(None, {self.input_name: blob})
-            if outputs:
-                raw_detections.extend(
-                    self._parse_detections(outputs[0], crop, side, letterbox=meta)
+        if self.supports_dynamic_batch and self.batch_size > 1 and len(all_crops) > 1:
+            for start in range(0, len(all_crops), self.batch_size):
+                chunk = all_crops[start : start + self.batch_size]
+                preprocessed = [self._preprocess_crop_letterbox(crop.image) for crop in chunk]
+                batch_blob = np.ascontiguousarray(
+                    np.concatenate([blob for blob, _ in preprocessed], axis=0),
+                    dtype=np.float32,
                 )
+                outputs = self.session.run(None, {self.input_name: batch_blob})
+                if not outputs:
+                    continue
+                batch_out = np.asarray(outputs[0])
+                if batch_out.ndim == 3 and batch_out.shape[0] == len(chunk):
+                    for idx, (crop, (_, meta)) in enumerate(zip(chunk, preprocessed, strict=True)):
+                        raw_detections.extend(
+                            self._parse_detections(batch_out[idx], crop, side, letterbox=meta)
+                        )
+                elif len(chunk) == 1:
+                    raw_detections.extend(
+                        self._parse_detections(
+                            batch_out, chunk[0], side, letterbox=preprocessed[0][1]
+                        )
+                    )
+        else:
+            for crop in all_crops:
+                blob, meta = self._preprocess_crop_letterbox(crop.image)
+                outputs = self.session.run(None, {self.input_name: blob})
+                if outputs:
+                    raw_detections.extend(
+                        self._parse_detections(outputs[0], crop, side, letterbox=meta)
+                    )
         return _nms_defects(raw_detections, iou_threshold=self.nms_iou_threshold)
 
 
@@ -738,6 +829,7 @@ class LightGBMGradeAggregator:
         if self.model_path.suffix.lower() == ".onnx":
             self._ort_session = ort.InferenceSession(
                 str(self.model_path),
+                sess_options=_build_ort_session_options(),
                 providers=_default_ort_providers(),
             )
         else:
@@ -793,7 +885,16 @@ def build_segmenter(model_path: Path | None) -> CardSegmenter:
 def build_defect_detector(model_path: Path | None) -> DefectDetector:
     """Создает ONNX-детектор дефектов при наличии весов, иначе фоллбек."""
     if model_path is not None and model_path.is_file():
-        return OnnxDefectDetector(model_path)
+        batch_size = 8
+        raw_batch = os.getenv("DEFECTS_BATCH_SIZE", "").strip()
+        if raw_batch:
+            try:
+                parsed = int(raw_batch)
+                if parsed >= 1:
+                    batch_size = parsed
+            except ValueError:
+                pass
+        return OnnxDefectDetector(model_path, batch_size=batch_size)
     return FallbackDefectDetector()
 
 
