@@ -10,6 +10,7 @@ from ml.geometry import (
     CANONICAL_HEIGHT,
     CANONICAL_WIDTH,
     CORNER_CROP_SIZE,
+    DEFAULT_EDGE_SEGMENT_LENGTH,
     CardCropsBundle,
     CropKind,
     CropRegion,
@@ -84,6 +85,39 @@ def test_edge_crops_dimensions_and_content() -> None:
         assert edge.kind == CropKind.EDGE
         x1, y1, x2, y2 = edge.bbox_px
         assert np.array_equal(edge.image, scan[y1:y2, x1:x2])
+
+
+def test_edge_crops_segmented_tiling_and_roundtrip() -> None:
+    scan = _make_unique_canonical_scan()
+    edges = generate_edge_crops(scan, edge_width=256, segment_length=DEFAULT_EDGE_SEGMENT_LENGTH)
+
+    # 1500 px при 640/0.25 -> 3 сегмента (top, bottom); 2100 px -> 5 сегментов (left, right)
+    assert len(edges) == 16
+    top_segs = [e for e in edges if e.name.startswith("edge_top_")]
+    left_segs = [e for e in edges if e.name.startswith("edge_left_")]
+    assert len(top_segs) == 3
+    assert len(left_segs) == 5
+    assert all(e.image.shape == (256, 640, 3) for e in top_segs)
+    assert all(e.image.shape == (640, 256, 3) for e in left_segs)
+
+    # Полное покрытие по всей длине краёв
+    top_cov = np.zeros(CANONICAL_WIDTH, dtype=np.int32)
+    for seg in top_segs:
+        top_cov[seg.bbox_px[0] : seg.bbox_px[2]] += 1
+    assert bool(np.all(top_cov >= 1))
+
+    left_cov = np.zeros(CANONICAL_HEIGHT, dtype=np.int32)
+    for seg in left_segs:
+        left_cov[seg.bbox_px[1] : seg.bbox_px[3]] += 1
+    assert bool(np.all(left_cov >= 1))
+
+    # Round-trip координат на сегменте края
+    seg = left_segs[2]
+    local_px = (20.0, 100.0, 120.0, 220.0)
+    norm = crop_pixel_bbox_to_normalized(seg, local_px)
+    rec = normalized_bbox_to_crop_pixel(seg, norm)
+    assert rec is not None
+    assert np.allclose(rec, local_px, atol=1e-4)
 
 
 @pytest.mark.parametrize(

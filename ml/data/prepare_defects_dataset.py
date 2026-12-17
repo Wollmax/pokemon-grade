@@ -24,6 +24,8 @@ from PIL import Image, UnidentifiedImageError
 from backend.app.inference import DEFECT_CLASS_ORDER, OnnxCardSegmenter, SegmentationOutput
 from backend.app.model_registry import ModelRegistry, ModelStage
 from ml.geometry.crops import (
+    DEFAULT_EDGE_SEGMENT_LENGTH,
+    DEFAULT_SURFACE_OVERLAP,
     CropRegion,
     generate_all_crops,
     normalized_bbox_to_crop_pixel,
@@ -487,6 +489,8 @@ def prepare_defects_dataset(
     negative_ratio: float = 0.25,
     min_visibility: float = 0.25,
     min_box_px: float = 4.0,
+    edge_segment_length: int | None = DEFAULT_EDGE_SEGMENT_LENGTH,
+    edge_segment_overlap: float = DEFAULT_SURFACE_OVERLAP,
     seed: int = 42,
     clean_output: bool = True,
 ) -> DefectsPrepareStats:
@@ -540,7 +544,11 @@ def prepare_defects_dataset(
             continue
 
         unique_counts[sample.split] += 1
-        bundle = generate_all_crops(warped_bgr)
+        bundle = generate_all_crops(
+            warped_bgr,
+            edge_segment_length=edge_segment_length,
+            edge_segment_overlap=edge_segment_overlap,
+        )
         base_stem = (
             f"{sample.dataset_name}_{sample.split}_{sample.image_path.stem}_{sample.image_hash[:8]}"
         )
@@ -620,6 +628,8 @@ def prepare_defects_dataset(
         "negative_crops": neg_counts,
         "total_crops": total_counts,
         "negative_ratio_target": negative_ratio,
+        "edge_segment_length": edge_segment_length,
+        "edge_segment_overlap": edge_segment_overlap,
         "class_schema_nc": len(DEFECT_CLASS_NAMES),
         "class_schema_names": list(DEFECT_CLASS_NAMES),
         "active_classes_v01": list(active_classes),
@@ -662,6 +672,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--negative-ratio", type=float, default=0.25)
     parser.add_argument("--min-visibility", type=float, default=0.25)
     parser.add_argument("--min-box-px", type=float, default=4.0)
+    parser.add_argument("--edge-segment-length", type=int, default=DEFAULT_EDGE_SEGMENT_LENGTH)
+    parser.add_argument("--edge-segment-overlap", type=float, default=DEFAULT_SURFACE_OVERLAP)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-clean", action="store_true")
     return parser.parse_args()
@@ -670,6 +682,7 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parse_args()
+    edge_seg_len = args.edge_segment_length if args.edge_segment_length > 0 else None
     stats = prepare_defects_dataset(
         raw_root=args.raw_root,
         output_dir=args.output_dir,
@@ -678,6 +691,8 @@ def main() -> None:
         negative_ratio=args.negative_ratio,
         min_visibility=args.min_visibility,
         min_box_px=args.min_box_px,
+        edge_segment_length=edge_seg_len,
+        edge_segment_overlap=args.edge_segment_overlap,
         seed=args.seed,
         clean_output=not args.no_clean,
     )

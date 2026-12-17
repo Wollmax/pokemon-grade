@@ -14,6 +14,7 @@ from ml.geometry.centering import (
 )
 from ml.geometry.crops import (
     CORNER_CROP_SIZE,
+    DEFAULT_EDGE_SEGMENT_LENGTH,
     DEFAULT_EDGE_WIDTH,
     DEFAULT_SURFACE_OVERLAP,
     DEFAULT_SURFACE_TILE_SIZE,
@@ -64,6 +65,7 @@ __all__ = [
     "CropKind",
     "CropRegion",
     "DEFAULT_CENTRAL_BAND_RATIO",
+    "DEFAULT_EDGE_SEGMENT_LENGTH",
     "DEFAULT_EDGE_WIDTH",
     "DEFAULT_MIN_INNER_AREA_RATIO",
     "DEFAULT_SLAB_INSET_RATIO",
