@@ -343,6 +343,7 @@ def test_insert_dataset_samples_executes_single_multi_row_insert() -> None:
     assert "NOT EXISTS" in sql
     assert "d.front_image_key = v.front_image_key" in sql
     assert "ON CONFLICT (grading_company, source_cert_number) DO NOTHING" in sql
+    assert "v.ground_truth_grade::numeric(3, 1)" in sql
     assert "RETURNING id" in sql
     assert "'unassigned'" in sql
     assert sql.count("%s") == len(rows) * 8
