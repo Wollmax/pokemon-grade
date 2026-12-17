@@ -29,6 +29,7 @@ DEFAULT_SOURCE_NAME = "tag_reports_v1"
 DEFAULT_TIMEOUT_SEC = 20.0
 DEFAULT_WORKERS = 16
 DEFAULT_RETRIES = 2
+DEFAULT_MAX_SIDE = 2100
 _POKEMON_CATEGORIES = frozenset({"pokémon", "pokemon"})
 
 
@@ -170,15 +171,28 @@ def load_tag_records(
     return records, len(raw_items), skipped
 
 
-def _is_valid_image_bytes(data: bytes) -> bool:
+def _save_validated_image(data: bytes, dest: Path, *, max_side: int | None) -> bool:
     if not data:
         return False
     try:
         with Image.open(io.BytesIO(data)) as img:
-            img.verify()
-        return True
+            img.load()
+            rgb = img.convert("RGB")
     except (UnidentifiedImageError, OSError, ValueError):
         return False
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    if max_side is not None and max_side > 0 and max(rgb.size) > max_side:
+        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        rgb.save(tmp_path, format="JPEG", quality=92, optimize=True)
+    elif max_side is not None and max_side > 0:
+        # Keep original bytes if already within max_side
+        tmp_path.write_bytes(data)
+    else:
+        tmp_path.write_bytes(data)
+    tmp_path.replace(dest)
+    return True
 
 
 def _default_fetcher(url: str, timeout: float) -> bytes:
@@ -194,6 +208,7 @@ def _download_one(
     fetcher: Callable[[str, float], bytes],
     timeout: float,
     retries: int,
+    max_side: int | None,
 ) -> tuple[str, str | None]:
     """Скачивает один файл, если его ещё нет локально ('skipped'|'downloaded'|'failed')."""
     if dest.is_file() and dest.stat().st_size > 0:
@@ -203,13 +218,9 @@ def _download_one(
     for attempt in range(retries + 1):
         try:
             data = fetcher(url, timeout)
-            if not _is_valid_image_bytes(data):
+            if not _save_validated_image(data, dest, max_side=max_side):
                 last_err = f"Некорректное изображение: {url}"
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = dest.with_suffix(dest.suffix + ".part")
-            tmp_path.write_bytes(data)
-            tmp_path.replace(dest)
             return "downloaded", None
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = f"{type(exc).__name__}: {exc}"
@@ -229,6 +240,7 @@ def ingest_tag_reports(
     workers: int = DEFAULT_WORKERS,
     timeout: float = DEFAULT_TIMEOUT_SEC,
     retries: int = DEFAULT_RETRIES,
+    max_side: int | None = DEFAULT_MAX_SIDE,
     limit: int | None = None,
     fetcher: Callable[[str, float], bytes] | None = None,
 ) -> IngestReport:
@@ -256,6 +268,7 @@ def ingest_tag_reports(
                     fetcher=fetch_fn,
                     timeout=timeout,
                     retries=retries,
+                    max_side=max_side,
                 )
             ] = (rec.certificate, "front")
             future_map[
@@ -266,6 +279,7 @@ def ingest_tag_reports(
                     fetcher=fetch_fn,
                     timeout=timeout,
                     retries=retries,
+                    max_side=max_side,
                 )
             ] = (rec.certificate, "back")
 
@@ -355,6 +369,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--retries", type=int, default=DEFAULT_RETRIES, help="Повторы при ошибке скачивания."
     )
     parser.add_argument(
+        "--max-side",
+        type=int,
+        default=DEFAULT_MAX_SIDE,
+        help="Макс. сторона изображения в px (0 — без сжатия, по умолчанию 2100).",
+    )
+    parser.add_argument(
         "--limit", type=int, default=None, help="Ограничить число карт (для теста)."
     )
     parser.add_argument("--report", type=Path, default=None, help="Путь к JSON-отчёту.")
@@ -379,6 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=args.workers,
             timeout=args.timeout,
             retries=args.retries,
+            max_side=args.max_side if args.max_side > 0 else None,
             limit=args.limit,
         )
     except (FileNotFoundError, ValueError) as exc:
