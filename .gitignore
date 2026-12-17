@@ -3,7 +3,7 @@
 .env.local
 .env.*.local
 
-# Датасеты, фото и видео (хранить только в Cloudflare R2 / S3)
+# Датасеты, фото и видео (хранить только в Backblaze B2 / S3)
 datasets/
 data/raw/
 data/processed/
@@ -18,7 +18,7 @@ data/processed/
 *.avi
 *.mkv
 
-# Веса моделей и артефакты обучения (версионировать через R2 / HF Hub / DVC)
+# Веса моделей и артефакты обучения (версионировать через Backblaze B2 / HF Hub / DVC)
 *.pt
 *.pth
 *.onnx

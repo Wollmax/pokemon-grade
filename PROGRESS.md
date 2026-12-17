@@ -1,8 +1,8 @@
 # PROGRESS.md — Текущий прогресс проекта PokeGrader AI
 
-**Последнее обновление:** 2026-12-16  
-**Текущая фаза:** Фаза 3 — Детекция дефектов и рабочий MVP (Lead) / Фаза 1 — Данные (Worker)  
-**Общий статус:** Завершен полный прогон каталога `cards_catalog` в Supabase (`DINOv2-base` + `pgvector`: 20 906 карт, `Top-1: 94.0%`, `Top-3: 98.0%`). Завершена Фаза 2 (`homography.py`, `centering.py`, `crops.py`, продакшн-модель `seg-yolo11s-v0.1` с `mAP@50(M)=0.9753`), реализован FastAPI-бэкенд (`/health`, `/api/v1/grade`) и минимальный веб-интерфейс съемки с маской-рамкой `63×88`, клиентским пре-чеком и отчетом `GradingResult` (`frontend/web/`).
+**Последнее обновление:** 2026-12-17  
+**Текущая фаза:** Фаза 3 — Детекция дефектов и рабочий MVP (Lead, в работе `phase3-defects-v02`) / Фаза 1 — Данные (Worker, добор реальных размеченных выборок)  
+**Общий статус:** Закрыта Фаза 0, собрана база каталога (`cards_catalog`: 20 906 карт, `DINOv2-base` + `pgvector`, `Top-1: 94.0%`, `Top-3: 98.0%`), готова геометрия и продакшн-сегментация контура карты (`seg-yolo11s-v0.1`, `mAP@50(M)=0.9753`), подняты FastAPI (`/api/v1/grade`, `/api/v1/identify`), Android APK и веб-интерфейс (`frontend/web/`), обучен базовый детектор `defects-yolo11m-v0.1` (`Staging v0.1`, `val mAP@50=0.1493`), а со стороны Worker смержены все 8 PR с утилитами подготовки данных, доками и синтетикой (#13, #16, #17, #19–#23). В то же время ключевые блоки до рабочего MVP и v2 ещё впереди: `dataset_samples` в Supabase пока пуста (не собран размеченный пул фото с грейдами), нет разметки внутренней рамки `inner_frame`, в детекторе дефектов активны только 3 из 8 классов (идёт итерация `v0.2`), не обучен `LightGBM`-агрегатор, инференс на CPU занимает ~35 сек (цель ≤ 3–5 сек) и не проведён слепой тест на 100–200 картах PSA.
 
 ## 1. Правило обновления этого файла
 
@@ -11,29 +11,73 @@
 После каждого смерженного Pull Request в `main` Lead-разработчик (или агент):
 1. Закрывает задачу в БД: `python scripts/tasks.py done <task_id>`.
 2. Обновляет дату в шапке этого файла.
-3. Меняет статус задачи (`[ ]` → `[x]`) и при необходимости обновляет таблицу метрик.
+3. Меняет статус задачи (`[ ]` / `[/]` → `[x]`) в соответствующей фазе и при необходимости обновляет таблицу метрик.
 
-## 2. Текущий спринт (Фаза 1 → Фаза 2)
+## 2. Прогресс по этапам (Фазы 0–4)
 
-| Статус | Задача | Владелец | Ветка / PR |
+### Фаза 0 — Фундамент и синхронизация (Завершена)
+
+| Статус | Задача | Владелец | Ветка / PR / Трекер |
 | :--- | :--- | :--- | :--- |
 | `[x]` | Спроектировать архитектуру MVP (`ARCHITECTURE.md`) | Lead (Ты) | init |
 | `[x]` | Описать правила агентов (`AGENTS.md`) и роли (`ROLES_AND_TASKS.md`) | Lead (Ты) | init |
 | `[x]` | Создать схему БД (`db/schema.sql`) и контракты (`shared/contracts.py`) | Lead (Ты) | init |
 | `[x]` | Подготовить дорожную карту (`ROADMAP.md`) и трекер (`PROGRESS.md`) | Lead (Ты) | init |
-| `[x]` | Создать GitHub-репозиторий, запушить стартовые файлы, защитить `main` | Lead (Ты) | init |
-| `[x]` | Добавить `docker-compose.yml` (Postgres + `pgvector`) и `pyproject.toml` | Lead (Ты) | init |
-| `[x]` | Поднять бакет `pokegrader-storage` в Backblaze B2 (ключи `pokegrader-lead` / `pokegrader-worker`) и БД в Supabase, выдать доступы обоим участникам | Lead (Ты) | feat/storage-and-infra-check |
-| `[x]` | Наполнить таблицу `cards_catalog` (`DINOv2-base` + `pgvector`, поиск `IdentifiedCard`, полный прогон 20 906 карт: `Top-1: 94.0%`, `Top-3: 98.0%`) | Lead (Ты) | fix/catalog-chunked-skip-existing + feat/catalog-match-subsets-and-sv |
-| `[x]` | Реализовать OpenCV-модуль гомографии (`ml/geometry/homography.py`: `1500×2100 px`, автоповорот в портрет, жесткий кроп слаба, перенос масок и `NormalizedBBox`) | Lead (Ты) | feat/geometry-homography |
-| `[x]` | Реализовать стратифицированное разбиение `train` / `val` / `test` и выгрузку локального манифеста (`.jsonl` / `.parquet`, `phase1-dataset-split-manifest`) | Lead (Ты) | feat/dataset-split-manifest |
-| `[x]` | Реализовать геометрический расчет центровки (лицо + оборот, `PSA`/`BGS`/`CGC`) и генератор кропов (`ml/geometry/centering.py`, `ml/geometry/crops.py`) | Lead (Ты) | feat/centering-and-crops |
-| `[x]` | Собрать FastAPI `/api/v1/grade`: ONNX-инференс, DINOv2+pgvector и расчет `GradingROI` (`phase3-backend-grade-api`) | Lead (Ты) | feat/backend-grade-api |
-| `[x]` | Обучить `YOLOv11s-seg` (`AMP`), экспортировать `segmentation.onnx` и зарегистрировать в B2/`model_runs` (`phase2-train-segmentation`) | Lead (Ты) | ml/train-segmentation |
-| `[x]` | Сделать минимальный веб-интерфейс съемки с маской-рамкой, проверкой резкости и отчетом (`phase3-web-capture-ui`) | Lead (Ты) | feat/web-capture-ui |
-| `[x]` | Сформировать кроп-датасет дефектов, обучить `YOLOv11m`, экспортировать `defects.onnx` и зарегистрировать в B2/`model_runs` (`phase3-train-defects`) | Lead (Ты) | ml/train-defects |
-| `[ ]` | Скачать стартовые открытые датасеты (Roboflow / Kaggle) и проверить качество | Worker (Друг) | — |
-| `[ ]` | Написать скрипт фильтрации смазанных фото (Лапласиан) в `ml/data/` | Worker (Друг) | — |
+| `[x]` | Создать GitHub-репозиторий, запушить стартовые файлы и настроить `WORKFLOW_GIT.md` | Lead (Ты) | init + PR #1 |
+| `[x]` | Добавить `docker-compose.yml` (резерв Postgres + `pgvector`) и `pyproject.toml` | Lead (Ты) | init + PR #2 |
+| `[x]` | Поднять бакет `pokegrader-storage` в Backblaze B2 (`pokegrader-lead` / `pokegrader-worker`) и БД в Supabase, добавить `tasks.py` | Lead (Ты) | PR #3, #5 (`feat/storage-and-infra-check`, `feat/task-locks-supabase`) |
+| `[x]` | Синхронизировать `PROGRESS.md`, `ROADMAP.md`, `README.md` и `.gitignore` | Worker (Друг) | PR #16 (`docs-sync-progress-roadmap`, `done`) |
+
+### Фаза 1 — Данные и каталог карт (Утилиты готовы, сбор размеченных фото открыт)
+
+| Статус | Задача | Владелец | Ветка / PR / Трекер |
+| :--- | :--- | :--- | :--- |
+| `[x]` | Наполнить таблицу `cards_catalog` (`DINOv2-base` + `pgvector`, 20 906 карт, `Top-1: 94.0%`, `Top-3: 98.0%`) | Lead (Ты) | PR #4, #6, #7 (`phase1-cards-catalog-dinov2`, `done`) |
+| `[x]` | Реализовать стратифицированное разбиение `train` / `val` / `test` и выгрузку манифеста (`.jsonl` / `.parquet`) | Lead (Ты) | PR #9 (`phase1-dataset-split-manifest`, `done`) |
+| `[x]` | Написать скрипт фильтрации смазанных фото (Лапласиан) в `ml/data/blur_filter.py` | Worker (Друг) | PR #13 (`phase1-laplacian-filter`, `done`) |
+| `[x]` | Написать скрипт побайтовой дедупликации по SHA-256 в `ml/data/dedup_images.py` | Worker (Друг) | PR #17 (`phase1-dedup-images`, `done`) |
+| `[x]` | Написать скрипт фильтрации пересвеченных фото в `ml/data/glare_filter.py` | Worker (Друг) | PR #20 (`phase1-glare-filter`, `done`) |
+| `[x]` | Написать скрипт идемпотентной загрузки датасетов в Backblaze B2 (`ml/data/upload_datasets.py`) | Worker (Друг) | PR #21 (`phase1-datasets-upload-b2`, `done`) |
+| `[x]` | Написать CLI-скрипт регистрации датасета в `dataset_samples` (`ml/data/register_dataset_samples.py`) | Worker (Друг) | PR #22 (`phase1-dataset-samples-import`, `review` — нужен follow-up на чанкинг) |
+| `[x]` | Подготовить скрипт инспекции `ml/data/inspect_dataset.py` и проверить стартовые датасеты (проверены 2 набора Hugging Face без `.txt` разметки; сам пул для обучения добирается отдельной задачей ниже) | Worker (Друг) | PR #23 смержен (`phase1-datasets-download`, `review` в трекере) |
+| `[ ]` | Доработать `register_dataset_samples.py`: чанкинг `INSERT` под лимит Supabase Session Pooler (~21–24 KB) и защита от дублей по `front_image_key` | Worker (Друг) | follow-up к PR #22 |
+| `[ ]` | Собрать и загрузить в B2/`dataset_samples` стартовый пул 1 500–2 000+ отфильтрованных фото с известными грейдами (PSA/CGC/TAG + свои raw-карты; сейчас в `dataset_samples` 0 строк) | Worker + Lead | — |
+| `[ ]` | Сформировать и верифицировать таблицу `defect_annotations` в Supabase под обучение детектора и агрегатора | Worker + Lead | — |
+
+### Фаза 2 — Геометрия и сегментация (Контур карты готов, внутренняя рамка открыта)
+
+| Статус | Задача | Владелец | Ветка / PR / Трекер |
+| :--- | :--- | :--- | :--- |
+| `[x]` | Реализовать OpenCV-модуль гомографии (`ml/geometry/homography.py`: `1500×2100 px`, автоповорот, жесткий кроп слаба) | Lead (Ты) | PR #8 (`phase2-geometry-homography`, `done`) |
+| `[x]` | Реализовать геометрический расчет центровки (`centering.py`) и генератор кропов (`crops.py`: углы `512×512`, края, тайлы) | Lead (Ты) | PR #10 (`phase2-centering-and-crops`, `done`) |
+| `[x]` | Обучить `YOLOv11s-seg` (`AMP`), экспортировать `segmentation.onnx` и зарегистрировать в B2/`model_runs` (`seg-yolo11s-v0.1`, `mAP@50(M)=0.9753`) | Lead (Ты) | PR #14 (`phase2-train-segmentation`, `done`) |
+| `[ ]` | Разметить внутреннюю рамку карты (`inner_frame`, 500–1 000 масок) и дообучить `YOLOv11s-seg` (`v0.2` на 2 класса: `card` + `inner_frame`) для точной центровки | Worker + Lead | — |
+
+### Фаза 3 — Детекция дефектов, агрегатор грейдов и рабочий MVP (В активной работе)
+
+| Статус | Задача | Владелец | Ветка / PR / Трекер |
+| :--- | :--- | :--- | :--- |
+| `[x]` | Собрать FastAPI `/api/v1/grade`: ONNX-инференс, `DINOv2` + `pgvector` и расчёт `GradingROI` | Lead (Ты) | PR #11 (`phase3-backend-grade-api`, `done`) |
+| `[x]` | Добавить FastAPI-сервер идентификации карт (`/api/v1/identify`) и Android-клиент сканера (`frontend/android/`) | Lead (Ты) | PR #12 (`feat/card-scanner-api-apk`) |
+| `[x]` | Сделать минимальный веб-интерфейс съемки с маской-рамкой `63×88`, пре-чеком резкости и отчетом (`frontend/web/`) | Lead (Ты) | PR #15 (`phase3-web-capture-ui`, `done`) |
+| `[x]` | Подготовить базовый кроп-датасет дефектов (3 класса), обучить `YOLOv11m` (`defects-yolo11m-v0.1`, Staging), экспортировать `defects.onnx` | Lead (Ты) | PR #18 (`phase3-train-defects`, `done`) |
+| `[x]` | Написать скрипт синтетических аугментаций дефектов с YOLO-разметкой (`ml/data/synthetic_defects.py`) | Worker (Друг) | PR #19 (`phase3-synthetic-defects`, `done`) |
+| `[/]` | Улучшить детектор дефектов `v0.2`: тайлинг полос краёв `640×256`, баланс high-res данных и дообучение `YOLOv11m` | Lead (Ты) | `ml/defects-v0.2` (`phase3-defects-v02`, `in_progress`) |
+| `[ ]` | Добрать/доразметить оставшиеся 5 классов дефектов (`whitening`, `print_line`, `dent`, `crease`, `stain`), подключить синтетику и вывести `defects.onnx` в Production | Worker + Lead | — |
+| `[ ]` | Собрать табличные признаки (центровка + дефекты по зонам обеих сторон) и обучить `LightGBM`-агрегатор грейдов 1–10 (`QWK` / `±1 acc`), экспортировать и зарегистрировать в `model_runs` | Lead (Ты) | — |
+| `[ ]` | Наполнить цены в `cards_catalog` и проверить живую интеграцию `PriceCharting` / `JustTCG` для расчёта `GradingROI` | Lead (Ты) | — |
+| `[ ]` | Оптимизировать скорость сквозного инференса с ~35 сек (CPU ONNX) до целевых ≤ 3–5 сек на карту (батчинг кропов / GPU-провайдер) | Lead (Ты) | — |
+| `[ ]` | Прогнать слепой тест MVP на 100–200 отложенных картах с известным грейдом PSA (цель: ±1 грейд ≥ 85%, валидный `GradingResult`) и собрать таблицу ошибок | Worker + Lead | — |
+
+### Фаза 4 — Усиление точности и v2 (После MVP)
+
+| Статус | Задача | Владелец | Ветка / PR / Трекер |
+| :--- | :--- | :--- | :--- |
+| `[ ]` | Active Learning: разобрать ошибки MVP на границе **PSA 9 vs PSA 10** и доразметить сложные случаи (*whitening*, царапины на голофольге) | Worker + Lead | — |
+| `[ ]` | Добавить 5-ю модель (`ConvNeXt-Small`) для тонкого скоринга поверхности и углов | Lead (Ты) | — |
+| `[ ]` | Реализовать режим короткого видео (3–6 сек под наклоном): отбор резких кадров и отделение движущегося блика от статичной царапины | Lead (Ты) | — |
+| `[ ]` | Добавить базовый бинарный детектор подделок (Proxy / Fake) | Lead + Worker | — |
+| `[ ]` | Перенести финальное обучение на облачную GPU (RTX 4090 / A100) при росте выборки > 15–20 тыс. карт | Lead (Ты) | — |
 
 ## 3. Журнал обученных моделей (Benchmark Log)
 
@@ -47,7 +91,7 @@
 
 ## 4. Открытые решения и блокеры
 
-Перед началом Фазы 1 нужно закрыть 3 организационных вопроса:
+Организационные вопросы перед Фазой 1 (все 3 закрыты):
 
 1. **Где поднимаем PostgreSQL + `pgvector`?** `[x]` **[Решено]** Облачный **Supabase** (PostgreSQL 16 + `pgvector`, подключение через Session pooler, порт `5432`, IPv4, `?sslmode=require`). Локальный `docker-compose.yml` остается как опциональный резерв для локальных тестов.
 2. **Где храним фото и `.onnx` веса?** `[x]` **[Решено]** **Backblaze B2** (S3-совместимое хранилище, приватный бакет `pokegrader-storage`, 10 GB бесплатно без карты, `S3_ENDPOINT_URL=https://s3.<REGION>.backblazeb2.com`, отдельные ключи `pokegrader-lead` и `pokegrader-worker`; Cloudflare R2 / AWS S3 возможны только как альтернатива).
@@ -66,6 +110,13 @@
 - **2026-12-16:** В `ml/data/split_manifest.py` и `scripts/export_dataset_manifest.py` (`phase1-dataset-split-manifest`) реализовано детерминированное групповое стратифицированное разбиение (`quality_flag = 'ok'`, непустой `ground_truth_grade`) с жесткой защитой от утечки данных по приоритету `card_id` → `(grading_company, source_cert_number)` → `id` и явной проверкой-инвариантом `validate_no_leakage`. Стратификация использует нормированный критерий $\Delta\chi^2$ (баланс внутри страты и глобально с объединением редких грейдов в ближайшие числовые бины), поддерживает инкрементальное сохранение уже зафиксированных сплитов (`--recompute` для пересчета), пакетный `UPDATE ... WHERE id = ANY(%s::uuid[])` под Supabase pooler и экспорт в `.jsonl` и `.parquet` с явной PyArrow-схемой и контрактами `shared/contracts.py` (`CardSide`, `DefectType`, `NormalizedBBox`, `SCHEMA_VERSION`).
 - **2026-12-16:** В `ml/geometry/centering.py` реализован расчет центровки по центральной полосе (`central_band_ratio=0.60`, медиана по крупнейшей связной компоненте маски с заполнением внутренних дыр) — это исключает влияние скругленных углов и локальных шумов маски, гарантирует точное равенство `left_pct + right_pct == 100.0` и `top_pct + bottom_pct == 100.0` и оценивает `score_10` по кусочно-линейным порогам `PSA` (55/45 фронт, 75/25 оборот), `BGS` и `CGC` с агрегацией `min(front, back)`. В `ml/geometry/crops.py` реализована нарезка канонического скана `1500×2100 px` без даунскейла (4 угла `512×512 px`, 4 полосы краев по `256 px`, перекрывающиеся тайлы поверхности `640×640 px` с `overlap=0.25` и 100% покрытием карты) и обратный маппинг локальных боксов (в пикселях и `[0.0, 1.0]`) в `NormalizedBBox` с клиппингом.
 - **2026-12-16:** Реализован модульный FastAPI-бэкенд инференса (`backend/app/model_registry.py`, `inference.py`, `pricing.py`, `pipeline.py`, `main.py`) для `GET /health` и `POST /api/v1/grade`: загрузка активных весов из `model_runs` + B2 с локальным кэшированием, `ImageQualityCheck` (Лапласиан + пересветы), `onnxruntime`-обертки и детерминированные фоллбеки для сегментации/дефектов/LightGBM-агрегатора, идентификация через `DINOv2` + `pgvector` под блокировкой и расчет `GradingROI` через `CompositePriceProvider` (`cards_catalog` + `PriceCharting`/`JustTCG` с таймаутами и TTL-кэшем).
+- **2026-12-16:** Добавлен FastAPI-сервер идентификации карт по фото (`backend/app/api.py`, PR #12): `POST /api/v1/identify` принимает изображение (до 15 MB) и возвращает список кандидатов `CardMatchItem` (`IdentifiedCard`, код сета, редкость, цены raw / PSA 9 / PSA 10, ссылка на эталонный скан) вместе с `latency_ms`, `blur_score`, `glare_ratio` и `device`; `GET /health` отдает статус БД, число карт в каталоге и устройство, `GET /api/v1/cards/{external_id}/image` — изображение карты. Работа с `cards_catalog` вынесена в слой `backend/app/catalog.py` (`CatalogMatch`, `search_similar_cards_detailed`). Сервер запускается командой `uvicorn backend.app.api:app` или скриптом `scripts/start_scanner_server.ps1` (порт `8000`, режимы туннеля `tailscale` / `localtunnel` / `cloudflare` / `localhostrun`). Android-клиент сканера (`frontend/android/`, Kotlin + Jetpack Compose + CameraX + OkHttp) снимает карту с рамкой-подсказкой `63/88`, обрезает кадр по ней (`CardCropper`: до `640 px`, JPEG с качеством `82`) и отправляет на сервер через `ScannerApiClient` (адрес сервера настраивается в приложении — `ServerPrefs`). Тесты — `tests/test_api_identify.py`.
+- **2026-12-16:** Worker-задача `phase1-laplacian-filter`: добавлен CLI-скрипт `ml/data/blur_filter.py` (PR #13) для фильтрации смазанных фото по дисперсии Лапласиана. Аргументы: `--input-dir`, `--output-dir`, `--threshold` (стартовое значение `100.0`, калибруется Lead на реальных данных), `--max-side` (по умолчанию `1500`), `--report`. Изображение читается через `Path.read_bytes()` + `cv2.imdecode` (не-ASCII пути в Windows не ломают прогон), уменьшается до длинной стороны `--max-side` (`cv2.INTER_AREA`), метрика — `cv2.Laplacian(gray, cv2.CV_64F).var()`; файлы с `blur_score >= threshold` копируются в `--output-dir`, по каждому файлу в JSONL-отчет пишется запись `file`, `blur_score`, `is_sharp`, `error`, в сводке — `total` / `sharp` / `blurred` / `failed`. Скрипт обрабатывает только файлы `.jpg` / `.jpeg` / `.png` / `.webp` в корне `--input-dir` (без рекурсии). Тесты — `tests/test_blur_filter.py`.
 - **2026-12-16:** Обучена модель сегментации контура карты `YOLOv11s-seg` (`seg-yolo11s-v0.1`) на объединённом датасете из 3 полигональных наборов Roboflow (`2 432` train / `186` val / `28` test после SHA-256 дедупликации с приоритетом `test > val > train` и фильтрации некорректных лейблов). Под RTX 4070 Laptop (8 GB VRAM) и Windows использована конфигурация `ml/configs/segmentation_yolo11s.yaml` (`imgsz=640`, `batch=8`, `nbs=64`, `amp=true`, `workers=0`). Итоговые метрики: `val mAP@50(M) = 0.9753`, `mAP@50-95(M) = 0.9301`, `mAP@50(B) = 0.9729`, `test mAP@50(M) = 1.000`. Модель экспортирована в `segmentation.onnx` (`opset=17`, `simplify=True`), прошла smoke-тест `OnnxCardSegmenter` + `rectify_card` (`latency_ms=326.89`), загружена в Backblaze B2 (`models/segmentation/seg-yolo11s-v0.1.onnx`) и зарегистрирована в `model_runs` с `is_production=TRUE`. В `backend/app/inference.py` добавлено декодирование нативного 2-выходного ONNX-формата Ultralytics (`output0`/`output1`, `letterbox`/`unletterbox`) с полной обратной совместимостью с 4D-масками `(1, 1|2, H, W)`.
 - **2026-12-16:** Реализован zero-build веб-интерфейс съемки и отчетов (`frontend/web/index.html`, `styles.css`, `app.js`), подключенный к FastAPI (`GET /`, `/static`, опциональный `CORSMiddleware` через `CORS_ALLOW_ORIGINS`): поддержка `getUserMedia` (`facingMode: "environment"`) с маской-рамкой `63/88`, fallback/десктопная загрузка файлов (включая drag-and-drop), клиентский пре-чек резкости (3×3 Лапласиан на `<canvas>`) и пересветов (`glare_ratio`) с возможностью принудительной отправки, а также полная визуализация `GradingResult` включая проекцию `NormalizedBBox` дефектов поверх превью.
 - **2026-12-16:** Подготовлен кроп-датасет дефектов (`ml/data/prepare_defects_dataset.py`) на базе `group-6-major-project_card-grader` и `iapregrading_cardchecker`: SHA-256 дедупликация с приоритетом `test > val > train` (0 пересечений также подтверждено по dHash ≤ 4), отбрасывание класса `Card` (`0`), перемаппинг в единую 8-классовую схему `DEFECT_CLASS_ORDER` (`corner_wear`, `edge_wear`, `scratch` активны в v0.1; остальные 5 классов зарезервированы), выравнивание через продакшн `seg-yolo11s-v0.1.onnx` + `rectify_card` (`1500×2100 px`, `rectification_fallbacks=0`) и нарезка через `ml/geometry/crops.py:generate_all_crops` с 25% долей негативных кропов (`24 881` train / `3 515` val / `1 757` test кропов; для обучения сформирована сбалансированная выборка `train_balanced.txt` на `6 000` кропов из обоих источников). Обновлён `OnnxDefectDetector` в `backend/app/inference.py` с `_letterbox_image`/обратным `unletterbox` и векторизованной фильтрацией. Обучен базовый детектор `defects-yolo11m-v0.1` (`ml/configs/defects_yolo11m.yaml`, `AMP`, `workers=0`, 10 эпох): `val mAP@50=0.1493` (`mAP@50-95=0.0572`, `P=0.2273`, `R=0.1823`; по классам: `corner_wear=0.3728`, `edge_wear=0.0124`, `scratch=0.0627`), `test mAP@50=0.1491` (`mAP@50-95=0.0569`; `corner_wear=0.3430`, `edge_wear=0.0164`, `scratch=0.0880`). Экспортирован `defects.onnx` (`opset=17`, `simplify=True`, выход `(1, 12, 8400)`), выполнен сквозной smoke-тест `GradingPipeline` (`latency_ms=35359.55` на CPU ONNX Runtime), артефакт загружен в Backblaze B2 (`models/defect_detector/defects-yolo11m-v0.1.onnx`) и честно зарегистрирован в `model_runs` со статусом `is_production=FALSE` (`Staging v0.1`). Ограничения v0.1 и план на v0.2: 1) узкие полосы краёв `1500×256` и `256×2100` при `letterbox` в `640×640` сжимаются до `~78 px` ширины (`edge_wear R=0.017`), требуется нарезка краёв на сегменты/тайлы в `crops.py` и детекторе; 2) 75% исходников `group-6` имеют размер `294×416` (5× апскейл до `1500×2100` замыливает мелкие царапины); 3) в v0.2 добрать разметку для оставшихся 5 классов (`whitening`, `print_line`, `dent`, `crease`, `stain`).
+- **2026-12-17:** Проведено ревью всех 8 этапов Worker (PR #13, #16, #17, #19, #20, #21, #22 и открытый PR #23), в Supabase закрыты в `done` 6 принятых задач (`phase1-laplacian-filter`, `docs-sync-progress-roadmap`, `phase1-dedup-images`, `phase3-synthetic-defects`, `phase1-glare-filter`, `phase1-datasets-upload-b2`), а `PROGRESS.md` реструктурирован обратно по фазам 0–4:
+  - `ml/data/blur_filter.py` (PR #13), `ml/data/dedup_images.py` (PR #17), `ml/data/glare_filter.py` (PR #20) и `ml/data/upload_datasets.py` (PR #21) приняты как рабочие утилиты.
+  - В `ml/data/synthetic_defects.py` (PR #19) зафиксированы некритичные ограничения: `iterdir()` без рекурсии, возможная коллизия `stem` при разных расширениях (`.jpg`/`.png`), отложенная валидация `--classes`, отсутствие проверки флага `ok` у `cv2.imencode` и фиксированные пиксельные размеры дефектов под кропы `512–640 px`.
+  - В `ml/data/register_dataset_samples.py` (PR #22, в `review`) выявлен критический риск при массовом импорте: `insert_dataset_samples` отправляет весь батч одним `INSERT ... VALUES ...` без чанкинга (упрётся в лимит ~21–24 KB исходящего SQL на одном соединении Supabase Session Pooler при >100–200 строках), а `ON CONFLICT (grading_company, source_cert_number)` не защищает от дублей для raw-карт без сертификата (`NULL`); требуется follow-up на чанкинг и дедупликацию по `front_image_key`.
+  - PR #23 (`ml/dataset-inspect`, `ml/data/inspect_dataset.py`, смержен в `main`, в `review`): скрипт инспекции корректен (мелкие нюансы: регистрозависимость `parent.name == "images"` и `_detect_split`), однако проверенные им наборы Hugging Face (`NoahMacLean1/pokemoncards` 478 фото `256×256` и `Alexleplusmeilleur/pokemon-card-dataset` 40 фото без `.txt` разметки) подходят только как вспомогательные и не закрывают сбор размеченного пула для обучения.
