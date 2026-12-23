@@ -65,6 +65,28 @@ def test_detect_inner_frame_margins_asymmetric_card() -> None:
 def test_detect_inner_frame_margins_uniform_image_returns_none() -> None:
     flat = np.full((840, 600, 3), (120, 120, 120), dtype=np.uint8)
     assert detect_inner_frame_margins(flat) is None
+    assert detect_inner_frame_margins(flat, side="front") is None
+
+
+def test_detect_inner_frame_margins_front_ignores_deep_artwork_bar() -> None:
+    # Синтетическая лицевая карта 1500x2100: реальная рамка 65/55 по X и 60/60 по Y,
+    # но на y=160 px (внутри 9.5% высоты) есть контрастная полоса шапки HP/арта.
+    card = _make_synthetic_card(
+        1500,
+        2100,
+        left_px=65,
+        right_px=55,
+        top_px=60,
+        bottom_px=60,
+        border_bgr=(190, 190, 190),
+        inner_bgr=(150, 175, 200),
+    )
+    card[155:195, 110:1390] = (10, 10, 220)
+    res = detect_inner_frame_margins(card, side="front")
+    assert res is not None
+    assert abs(res.left_pct - (100.0 * 65 / 120)) < 2.0
+    assert abs(res.top_pct - 50.0) < 2.0
+    assert res.y1 < 100
 
 
 def test_compute_centering_pct_sums_to_100() -> None:

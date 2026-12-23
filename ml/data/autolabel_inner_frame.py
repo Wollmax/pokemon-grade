@@ -30,6 +30,11 @@ DEFAULT_CENTRAL_BAND_RATIO: float = 0.50
 DEFAULT_MIN_MARGIN_RATIO: float = 0.025
 DEFAULT_MAX_MARGIN_RATIO: float = 0.095
 DEFAULT_OUTER_SEARCH_RATIO: float = 0.022
+DEFAULT_FRONT_MIN_MARGIN_X: float = 0.022
+DEFAULT_FRONT_MAX_MARGIN_X: float = 0.064
+DEFAULT_FRONT_MIN_MARGIN_Y: float = 0.017
+DEFAULT_FRONT_MAX_MARGIN_Y: float = 0.048
+DEFAULT_FRONT_OUTER_SEARCH_Y: float = 0.020
 DEFAULT_MAX_ERROR_PCT: float = 2.0
 
 
@@ -212,15 +217,63 @@ def _find_outer_and_inner_edge(
     return outer_idx, inner_idx, conf
 
 
+def _find_outer_and_inner_peaks(
+    profile_lab: NDArray[np.float32],
+    *,
+    outer_max_idx: int,
+    min_border_px: int,
+    max_border_px: int,
+    max_peaks: int = 4,
+) -> tuple[int, list[tuple[int, float]]]:
+    """Находит внешний край карты и до ``max_peaks`` локальных пиков внутренней рамки."""
+    n = profile_lab.shape[0]
+    if n < 12:
+        return 0, []
+
+    grad = np.linalg.norm(profile_lab[4:] - profile_lab[:-4], axis=1)
+
+    outer_hi = min(len(grad), max(4, outer_max_idx - 2))
+    outer_window = grad[:outer_hi]
+    outer_idx = 0
+    if outer_window.size > 0 and float(np.max(outer_window)) >= 15.0:
+        outer_idx = int(np.argmax(outer_window)) + 2
+
+    inner_lo = min(len(grad), outer_idx + max(4, min_border_px))
+    inner_hi = min(len(grad), outer_idx + max(min_border_px + 4, max_border_px))
+    if inner_hi <= inner_lo + 2:
+        return outer_idx, []
+
+    inner_window = grad[inner_lo:inner_hi]
+    max_g = float(np.max(inner_window))
+    if max_g < 5.0:
+        return outer_idx, []
+
+    thr = max(5.0, 0.25 * max_g)
+    peaks: list[tuple[int, float]] = []
+    for i in range(1, len(inner_window) - 1):
+        val = float(inner_window[i])
+        if val >= thr and val >= float(inner_window[i - 1]) and val >= float(inner_window[i + 1]):
+            peaks.append((inner_lo + i + 2, val))
+    if not peaks:
+        peaks.append((inner_lo + int(np.argmax(inner_window)) + 2, max_g))
+    return outer_idx, peaks[:max_peaks]
+
+
 def detect_inner_frame_margins(
     warped_bgr: NDArray[np.uint8],
     *,
+    side: str = "back",
     central_band_ratio: float = DEFAULT_CENTRAL_BAND_RATIO,
     min_margin_ratio: float = DEFAULT_MIN_MARGIN_RATIO,
     max_margin_ratio: float = DEFAULT_MAX_MARGIN_RATIO,
     outer_search_ratio: float = DEFAULT_OUTER_SEARCH_RATIO,
 ) -> InnerFrameMargins | None:
-    """Определяет внешнюю кромку карты и внутреннюю рамку на скане (`H × W × 3` BGR)."""
+    """Определяет внешнюю кромку карты и внутреннюю рамку на скане (`H × W × 3` BGR).
+
+    Для ``side='front'`` использует физически согласованные окна поиска по X/Y и
+    выбор 4-ки пиков с согласованной толщиной печатной рамки ``(L+R)/2 ≈ (T+B)/2``,
+    чтобы не проваливаться в внутренний арт, шапку HP или текстовый блок.
+    """
     if warped_bgr.ndim != 3 or warped_bgr.shape[2] != 3:
         raise ValueError("Ожидается цветное изображение BGR (H, W, 3).")
 
@@ -235,48 +288,102 @@ def detect_inner_frame_margins(
     x_lo = (w - band_w) // 2
     x_hi = x_lo + band_w
 
-    outer_max_x = max(8, int(w * outer_search_ratio))
-    min_bx = max(8, int(w * min_margin_ratio))
-    max_bx = max(min_bx + 8, int(w * max_margin_ratio))
-    search_w = min(w // 3, outer_max_x + max_bx + 8)
+    if side == "front":
+        outer_max_x = max(8, int(w * outer_search_ratio))
+        min_bx = max(8, int(w * DEFAULT_FRONT_MIN_MARGIN_X))
+        max_bx = max(min_bx + 8, int(w * DEFAULT_FRONT_MAX_MARGIN_X))
+        search_w = min(w // 3, outer_max_x + max_bx + 8)
 
-    outer_max_y = max(8, int(h * outer_search_ratio))
-    min_by = max(8, int(h * min_margin_ratio))
-    max_by = max(min_by + 8, int(h * max_margin_ratio))
-    search_h = min(h // 3, outer_max_y + max_by + 8)
+        outer_max_y = max(8, int(h * DEFAULT_FRONT_OUTER_SEARCH_Y))
+        min_by = max(8, int(h * DEFAULT_FRONT_MIN_MARGIN_Y))
+        max_by = max(min_by + 8, int(h * DEFAULT_FRONT_MAX_MARGIN_Y))
+        search_h = min(h // 3, outer_max_y + max_by + 8)
 
-    left_med = np.median(lab[y_lo:y_hi, :search_w], axis=0).astype(np.float32)
-    right_med = np.median(lab[y_lo:y_hi, w - search_w :][:, ::-1], axis=0).astype(np.float32)
-    top_med = np.median(lab[:search_h, x_lo:x_hi], axis=1).astype(np.float32)
-    bottom_med = np.median(lab[h - search_h :, x_lo:x_hi][::-1, :], axis=1).astype(np.float32)
+        left_med = np.median(lab[y_lo:y_hi, :search_w], axis=0).astype(np.float32)
+        right_med = np.median(lab[y_lo:y_hi, w - search_w :][:, ::-1], axis=0).astype(np.float32)
+        top_med = np.median(lab[:search_h, x_lo:x_hi], axis=1).astype(np.float32)
+        bottom_med = np.median(lab[h - search_h :, x_lo:x_hi][::-1, :], axis=1).astype(np.float32)
 
-    ol, il, lc = _find_outer_and_inner_edge(
-        left_med,
-        outer_max_idx=outer_max_x,
-        min_border_px=min_bx,
-        max_border_px=max_bx,
-    )
-    or_off, ir_off, rc = _find_outer_and_inner_edge(
-        right_med,
-        outer_max_idx=outer_max_x,
-        min_border_px=min_bx,
-        max_border_px=max_bx,
-    )
-    ot, it, tc = _find_outer_and_inner_edge(
-        top_med,
-        outer_max_idx=outer_max_y,
-        min_border_px=min_by,
-        max_border_px=max_by,
-    )
-    ob_off, ib_off, bc = _find_outer_and_inner_edge(
-        bottom_med,
-        outer_max_idx=outer_max_y,
-        min_border_px=min_by,
-        max_border_px=max_by,
-    )
+        ol, pl = _find_outer_and_inner_peaks(
+            left_med, outer_max_idx=outer_max_x, min_border_px=min_bx, max_border_px=max_bx
+        )
+        or_off, pr = _find_outer_and_inner_peaks(
+            right_med, outer_max_idx=outer_max_x, min_border_px=min_bx, max_border_px=max_bx
+        )
+        ot, pt = _find_outer_and_inner_peaks(
+            top_med, outer_max_idx=outer_max_y, min_border_px=min_by, max_border_px=max_by
+        )
+        ob_off, pb = _find_outer_and_inner_peaks(
+            bottom_med, outer_max_idx=outer_max_y, min_border_px=min_by, max_border_px=max_by
+        )
+        if not (pl and pr and pt and pb):
+            return None
 
-    if il is None or ir_off is None or it is None or ib_off is None:
-        return None
+        best_quad: tuple[int, int, int, int, float] | None = None
+        best_score = -1e9
+        for cand_l, gl in pl:
+            lm_px = cand_l - ol
+            for cand_r, gr in pr:
+                rm_px = cand_r - or_off
+                avg_h_px = 0.5 * (lm_px + rm_px)
+                for cand_t, gt_val in pt:
+                    tm_px = cand_t - ot
+                    for cand_b, gb in pb:
+                        bm_px = cand_b - ob_off
+                        avg_v_px = 0.5 * (tm_px + bm_px)
+                        grad_sum = min(gl, 30.0) + min(gr, 30.0) + min(gt_val, 30.0) + min(gb, 30.0)
+                        score = grad_sum - 1.5 * abs(avg_h_px - avg_v_px)
+                        if score > best_score:
+                            best_score = score
+                            conf = min(1.0, min(gl, gr, gt_val, gb) / 25.0)
+                            best_quad = (cand_l, cand_r, cand_t, cand_b, conf)
+        if best_quad is None:
+            return None
+        il, ir_off, it, ib_off, confidence = best_quad
+        lc = rc = tc = bc = confidence
+    else:
+        outer_max_x = max(8, int(w * outer_search_ratio))
+        min_bx = max(8, int(w * min_margin_ratio))
+        max_bx = max(min_bx + 8, int(w * max_margin_ratio))
+        search_w = min(w // 3, outer_max_x + max_bx + 8)
+
+        outer_max_y = max(8, int(h * outer_search_ratio))
+        min_by = max(8, int(h * min_margin_ratio))
+        max_by = max(min_by + 8, int(h * max_margin_ratio))
+        search_h = min(h // 3, outer_max_y + max_by + 8)
+
+        left_med = np.median(lab[y_lo:y_hi, :search_w], axis=0).astype(np.float32)
+        right_med = np.median(lab[y_lo:y_hi, w - search_w :][:, ::-1], axis=0).astype(np.float32)
+        top_med = np.median(lab[:search_h, x_lo:x_hi], axis=1).astype(np.float32)
+        bottom_med = np.median(lab[h - search_h :, x_lo:x_hi][::-1, :], axis=1).astype(np.float32)
+
+        ol, il, lc = _find_outer_and_inner_edge(
+            left_med,
+            outer_max_idx=outer_max_x,
+            min_border_px=min_bx,
+            max_border_px=max_bx,
+        )
+        or_off, ir_off, rc = _find_outer_and_inner_edge(
+            right_med,
+            outer_max_idx=outer_max_x,
+            min_border_px=min_bx,
+            max_border_px=max_bx,
+        )
+        ot, it, tc = _find_outer_and_inner_edge(
+            top_med,
+            outer_max_idx=outer_max_y,
+            min_border_px=min_by,
+            max_border_px=max_by,
+        )
+        ob_off, ib_off, bc = _find_outer_and_inner_edge(
+            bottom_med,
+            outer_max_idx=outer_max_y,
+            min_border_px=min_by,
+            max_border_px=max_by,
+        )
+
+        if il is None or ir_off is None or it is None or ib_off is None:
+            return None
 
     ox1 = ol
     ox2 = w - 1 - or_off
@@ -402,7 +509,7 @@ def generate_inner_frame_dataset(
             continue
 
         processed += 1
-        detected = detect_inner_frame_margins(rect.warped_image)
+        detected = detect_inner_frame_margins(rect.warped_image, side=side)
         if detected is None:
             rejected_detection += 1
             continue
