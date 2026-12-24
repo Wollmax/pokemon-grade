@@ -1,0 +1,45 @@
+# Конфигурация обучения YOLOv11s-seg v0.2 (2 класса: card + inner_frame) под 8 GB VRAM
+model: yolo11s-seg.pt
+data: data/processed/inner_frame_yolo_v02/data.yaml
+
+# Параметры под 8 GB VRAM (RTX 4060 / 4070 Laptop)
+imgsz: 640
+batch: 8
+nbs: 64
+amp: true
+overlap_mask: false
+device: 0
+workers: 0
+cache: false
+
+# Расписание обучения
+epochs: 60
+patience: 15
+optimizer: auto
+lr0: 0.01
+lrf: 0.01
+warmup_epochs: 3.0
+seed: 42
+deterministic: true
+
+# Аугментации под фото/видео карт Pokémon
+degrees: 15.0
+translate: 0.1
+scale: 0.25
+shear: 2.0
+perspective: 0.0005
+hsv_h: 0.015
+hsv_s: 0.4
+hsv_v: 0.3
+fliplr: 0.5
+flipud: 0.0
+mosaic: 0.4
+mixup: 0.0
+close_mosaic: 10
+
+# Выходные артефакты (игнорируются Git)
+project: runs/segment
+name: yolo11s_inner_frame_v02
+exist_ok: true
+plots: true
+save: true
