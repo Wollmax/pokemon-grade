@@ -60,7 +60,7 @@ def l2_normalize(vectors: np.ndarray, eps: float = 1e-12) -> np.ndarray:
         zero_mask = (norms < eps).squeeze(axis=1)
         if np.any(zero_mask):
             normalized[zero_mask] = 0.0
-        return normalized.astype(np.float32, copy=False)
+        return np.asarray(normalized, dtype=np.float32)
     raise ValueError(f"Ожидался 1D или 2D массив векторов, получено ndim={arr.ndim}.")
 
 
